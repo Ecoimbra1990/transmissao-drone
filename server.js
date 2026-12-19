@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { createReadStream } from 'node:fs';
 import { readdir, stat, access } from 'node:fs/promises';
-import { createServer as createTcpServer, createConnection } from 'node:net';
+import { createServer as createTcpServer, createConnection, isIP } from 'node:net';
 import { createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { extname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -59,7 +59,6 @@ if (process.env.PUBLIC_BASE_URL) {
 
 const dashboardSalt = randomBytes(16);
 const dashboardHash = scryptSync(dashboardPassword, dashboardSalt, 64);
-const secureCookie = process.env.NODE_ENV === 'production' ? '; Secure' : '';
 const mimeTypes = {
   '.css': 'text/css; charset=utf-8',
   '.html': 'text/html; charset=utf-8',
@@ -87,6 +86,34 @@ function sessionFrom(request) {
   }
   session.expiresAt = Date.now() + sessionLifetime;
   return token;
+}
+
+function isLoopbackAddress(address) {
+  return address === '127.0.0.1' || address === '::1' || address === '::ffff:127.0.0.1';
+}
+
+function clientAddress(request) {
+  const remoteAddress = request.socket.remoteAddress || 'unknown';
+  if (!isLoopbackAddress(remoteAddress)) return remoteAddress;
+
+  const forwardedFor = request.headers['x-forwarded-for'];
+  if (typeof forwardedFor !== 'string') return remoteAddress;
+  const forwardedAddress = forwardedFor.split(',').at(-1).trim();
+  return isIP(forwardedAddress) ? forwardedAddress : remoteAddress;
+}
+
+function isSecureRequest(request) {
+  if (request.socket.encrypted) return true;
+  if (!isLoopbackAddress(request.socket.remoteAddress)) return false;
+
+  const forwardedProto = request.headers['x-forwarded-proto'];
+  return typeof forwardedProto === 'string'
+    && forwardedProto.split(',').at(-1).trim().toLowerCase() === 'https';
+}
+
+function sessionCookie(token, request, maxAge = sessionLifetime / 1000) {
+  const secure = isSecureRequest(request) ? '; Secure' : '';
+  return `session=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAge}${secure}`;
 }
 
 function createSession(role, drone = null) {
@@ -363,7 +390,7 @@ async function handle(request, response) {
   }
 
   if (pathname === '/api/login' && request.method === 'POST') {
-    const ip = request.socket.remoteAddress || 'unknown';
+    const ip = clientAddress(request);
     const attempt = clearLoginAttempts(ip);
     if (attempt.count >= 5) return sendJson(response, 429, { error: 'Muitas tentativas. Aguarde 15 minutos e tente novamente.' });
     let credentials;
@@ -387,12 +414,12 @@ async function handle(request, response) {
     loginAttempts.delete(ip);
     const token = createSession('admin');
     return sendJson(response, 200, { authenticated: true, role: 'admin' }, {
-      'Set-Cookie': `session=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${sessionLifetime / 1000}${secureCookie}`,
+      'Set-Cookie': sessionCookie(token, request),
     });
   }
 
   if (pathname === '/api/viewer-link-login' && request.method === 'POST') {
-    const ip = request.socket.remoteAddress || 'unknown';
+    const ip = clientAddress(request);
     const attempt = clearLoginAttempts(ip);
     if (attempt.count >= 5) return sendJson(response, 429, { error: 'Muitas tentativas. Aguarde 15 minutos e tente novamente.' });
     let credentials;
@@ -415,7 +442,7 @@ async function handle(request, response) {
     return sendJson(response, 200, {
       authenticated: true, role: 'viewer', dronePath: viewer.path, droneName: viewer.name,
     }, {
-      'Set-Cookie': `session=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${sessionLifetime / 1000}${secureCookie}`,
+      'Set-Cookie': sessionCookie(token, request),
     });
   }
 
@@ -432,7 +459,7 @@ async function handle(request, response) {
   if (pathname === '/api/logout' && request.method === 'POST') {
     if (sessionToken) sessions.delete(sessionToken);
     return sendJson(response, 204, null, {
-      'Set-Cookie': `session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${secureCookie}`,
+      'Set-Cookie': sessionCookie('', request, 0),
     });
   }
 

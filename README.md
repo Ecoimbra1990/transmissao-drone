@@ -15,11 +15,13 @@ Cada drone usa um caminho RTMP seguro (por exemplo, `mavic3t` ou `drone-2`). O p
 
 ### Acesso do administrador e dos convidados
 
-No painel local, o administrador entra com `DASHBOARD_USER` e `DASHBOARD_PASSWORD`. No Pages, o login é feito pelo Supabase Auth. Selecione um drone, gere seu QR e compartilhe o link; o convidado só pode assistir ao fluxo correspondente.
+No painel local, o administrador entra com `DASHBOARD_USER` e `DASHBOARD_PASSWORD`. Selecione um drone, gere seu QR e compartilhe o link; o convidado só pode assistir ao fluxo correspondente.
 
-No modo local, links e sessões ficam em memória e são invalidados ao reiniciar o painel. O token do QR fica no fragmento da URL. Para convidados externos, `PUBLIC_BASE_URL` precisa apontar para um endereço HTTPS público que encaminhe com segurança ao painel local; sem isso o QR usa `localhost` e só funciona no próprio computador.
+No modo local, links e sessões ficam em memória e são invalidados ao reiniciar o painel. O token do QR fica no fragmento da URL. Para convidados externos, configure `PUBLIC_BASE_URL` com o endereço HTTPS público do notebook; sem isso o QR usa `localhost` e só funciona no próprio computador.
 
-## Supabase e Cloudflare Workers
+Para publicar o painel local pela internet, mantenha o Caddy em execução com `caddy run --config .\Caddyfile` e encaminhe TCP 80 e 443 do roteador ao notebook. O Caddy faz HTTPS e encaminha o painel para `127.0.0.1:3000`; não encaminhe as portas 3000, 8888 ou 9997. Encaminhe TCP 1935 apenas para a entrada RTMP do MediaMTX. Compartilhe com operadores externos somente os QR codes de visualização; não compartilhe as credenciais de administrador. O No-IP precisa continuar atualizado, e o painel/MediaMTX/Caddy precisam permanecer ligados no notebook.
+
+## Integração opcional com Supabase e Cloudflare Workers
 
 O frontend hospedado usa Supabase Auth e a Edge Function `vigia-api` para login, cadastro de drones, QR e emissão de tickets temporários de vídeo. O MediaMTX continua no notebook; o Worker não inicia processos locais. O gateway HTTPS do notebook expõe somente `/live/*`, sem publicar o painel administrativo ou a API de controle.
 
@@ -60,7 +62,7 @@ Requisitos: Node.js 22+ e PowerShell. Na primeira execução, o inicializador ba
 
 3. Use **Testar portas e iniciar** no painel. O teste verifica somente portas locais; não confirma encaminhamento do roteador, CGNAT nem acesso externo. Pressione `Ctrl+C` no PowerShell para encerrar o painel e o MediaMTX.
 
-O painel local fica vinculado a `127.0.0.1:3000`; HLS e API do MediaMTX ficam em loopback. A entrada RTMP escuta em TCP 1935. Mantenha o atualizador No-IP funcionando e encaminhe TCP 1935 ao notebook. Para assistir pela página Pages, instale Caddy no notebook, mantenha-o em execução com `caddy run --config .\Caddyfile` e encaminhe TCP 80 e 443 ao notebook. A configuração serve publicamente apenas `/live/*`; o restante responde 404. Libere essas portas no Firewall do Windows. No modo Docker, o MediaMTX continua sendo gerenciado pelo Compose, não pelo botão local.
+O painel local fica vinculado a `127.0.0.1:3000`; HLS e API do MediaMTX ficam em loopback. A entrada RTMP escuta em TCP 1935. Mantenha o atualizador No-IP funcionando e encaminhe TCP 1935 ao notebook. Para acesso externo ao painel, configure `PUBLIC_BASE_URL=https://dronecoppm.servecounterstrike.com`, mantenha o Caddy em execução e encaminhe TCP 80 e 443 ao notebook. A página local continua protegida por login; convidados devem receber QR codes de visualização. Libere as portas necessárias no Firewall do Windows. No modo Docker, o MediaMTX continua sendo gerenciado pelo Compose, não pelo botão local.
 
 ## Iniciar com Docker
 

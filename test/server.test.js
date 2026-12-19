@@ -150,6 +150,42 @@ test('protege o painel, autentica e encerra a sessão', async () => {
   assert.equal((await api('/api/media/status')).status, 401);
 });
 
+test('protege cookies HTTPS e limita tentativas por IP encaminhado pelo proxy', async () => {
+  const secureLogin = await api('/api/login', {
+    method: 'POST',
+    headers: {
+      'X-Forwarded-For': '198.51.100.10',
+      'X-Forwarded-Proto': 'https',
+    },
+    body: JSON.stringify({ username: 'unit-test', password: 'a-test-password-long-enough' }),
+  });
+  assert.equal(secureLogin.status, 200);
+  assert.match(secureLogin.headers.get('set-cookie'), /;\s*Secure(?:;|$)/i);
+
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const response = await api('/api/login', {
+      method: 'POST',
+      headers: { 'X-Forwarded-For': '198.51.100.20' },
+      body: JSON.stringify({ username: 'unit-test', password: 'wrong-password' }),
+    });
+    assert.equal(response.status, 401);
+  }
+
+  const blockedClient = await api('/api/login', {
+    method: 'POST',
+    headers: { 'X-Forwarded-For': '198.51.100.20' },
+    body: JSON.stringify({ username: 'unit-test', password: 'wrong-password' }),
+  });
+  assert.equal(blockedClient.status, 429);
+
+  const separateClient = await api('/api/login', {
+    method: 'POST',
+    headers: { 'X-Forwarded-For': '198.51.100.21' },
+    body: JSON.stringify({ username: 'unit-test', password: 'wrong-password' }),
+  });
+  assert.equal(separateClient.status, 401);
+});
+
 test('valida a origem RTMP e bloqueia publicação sem token', async () => {
   const authorized = await api('/api/media-auth', {
     method: 'POST',
