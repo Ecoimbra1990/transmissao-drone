@@ -602,7 +602,11 @@ async function handle(request, response) {
       return sendJson(response, 401, { error: 'Ticket de transmissão inválido ou expirado.' }, streamCorsHeaders());
     }
     try {
-      const upstream = await fetch(`${hlsOrigin}/${streamPath}`, {
+      const upstreamUrl = new URL(`${hlsOrigin.replace(/\/+$/, '')}/${streamPath}`);
+      for (const [name, value] of url.searchParams) {
+        if (name !== 'ticket') upstreamUrl.searchParams.append(name, value);
+      }
+      const upstream = await fetch(upstreamUrl, {
         headers: { Authorization: `Basic ${Buffer.from(`${viewerUser}:${viewerPassword}`).toString('base64')}` },
       });
       const contentType = upstream.headers.get('content-type') || 'application/octet-stream';

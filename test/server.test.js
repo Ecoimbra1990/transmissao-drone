@@ -62,12 +62,14 @@ function makeStreamTicket(dronePath, lifetimeSeconds = 600) {
 
 before(async () => {
   hlsServer = createHttpServer((request, response) => {
-    if (request.url === '/drone-2/index.m3u8') {
+    const requestUrl = new URL(request.url, 'http://localhost');
+    if (requestUrl.pathname === '/drone-2/index.m3u8' && !requestUrl.searchParams.has('ticket')) {
+      const session = requestUrl.searchParams.get('session');
       response.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' });
-      response.end('#EXTM3U\n#EXTINF:4,\nchunk-1.m4s\n');
+      response.end(`#EXTM3U\n#EXTINF:4,\nchunk-1.m4s${session ? `?session=${session}` : ''}\n`);
       return;
     }
-    if (request.url === '/drone-2/chunk-1.m4s') {
+    if (requestUrl.pathname === '/drone-2/chunk-1.m4s' && !requestUrl.searchParams.has('ticket')) {
       response.writeHead(200, { 'Content-Type': 'video/mp4' });
       response.end('segment');
       return;
@@ -266,6 +268,14 @@ test('valida ticket de vídeo, limita caminho e propaga o ticket aos segmentos H
   const segment = await api(`/live/drone-2/chunk-1.m4s?ticket=${encodeURIComponent(ticket)}`);
   assert.equal(segment.status, 200);
   assert.equal(await segment.text(), 'segment');
+
+  const sessionManifest = await api(`/live/drone-2/index.m3u8?session=media-session&ticket=${encodeURIComponent(ticket)}`);
+  assert.equal(sessionManifest.status, 200);
+  assert.match(await sessionManifest.text(), /chunk-1\.m4s\?session=media-session&ticket=/);
+
+  const sessionSegment = await api(`/live/drone-2/chunk-1.m4s?session=media-session&ticket=${encodeURIComponent(ticket)}`);
+  assert.equal(sessionSegment.status, 200);
+  assert.equal(await sessionSegment.text(), 'segment');
 
   const preflight = await api('/live/drone-2/index.m3u8', {
     method: 'OPTIONS',
