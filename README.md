@@ -1,27 +1,27 @@
-# Vigia — transmissão de drone
+# Vigia — transmissão de drones
 
-MVP de um painel web para o comandante acompanhar vídeo RTMP de um DJI Mavic 3T, gravações e posição recebida por telemetria.
+Painel para acompanhar múltiplos fluxos RTMP de drones via HLS, com multitela e gravações.
 
 ## O que já está incluído
 
-- Acesso administrativo por usuário/senha, com sessão protegida por cookie `HttpOnly` e limite de tentativas.
-- QR code com link de acesso por transmissão, criado pelo administrador e compartilhado com convidados; convidados só acessam o vídeo ao vivo.
+- Acesso administrativo local por usuário/senha, com sessão protegida por cookie `HttpOnly` e limite de tentativas; o site hospedado usa Supabase Auth.
+- Multitela com caminhos RTMP independentes e uma sessão/QR por drone no painel local.
+- Compartilhamento do link pelo WhatsApp com mensagem preenchida; o operador confirma o envio.
 - O administrador pode substituir ou revogar o link; isso invalida links anteriores e encerra sessões de convidados.
 - Ingestão RTMP e reprodução web via HLS, com autenticação do publisher e do leitor.
 - Gravação automática em segmentos MP4; arquivos mantidos por sete dias e listados no painel para download.
-- Mapa local em grade que mostra a última posição recebida por uma integração de telemetria, sem enviar coordenadas a provedores de mapa externos.
 
-O vídeo RTMP e a posição do drone são dados independentes. O painel **não** se conecta diretamente ao DJI Cloud Service nem presume que o RTMP contenha GPS. O endpoint de telemetria abaixo é a interface para um adaptador autorizado da DJI Cloud API; o formato exato de eventos/credenciais precisa ser configurado conforme a conta, o aplicativo e os recursos habilitados para o Mavic 3T.
+Cada drone usa um caminho RTMP seguro (por exemplo, `mavic3t` ou `drone-2`). O painel não se conecta diretamente ao DJI Cloud Service; o serviço DJI precisa publicar para o destino RTMP apresentado pelo painel.
 
 ### Acesso do administrador e dos convidados
 
-O administrador entra com `DASHBOARD_USER` e `DASHBOARD_PASSWORD`. No painel, clique em **Gerar QR code** e compartilhe a imagem ou o link. Ao abrir o link, o navegador do convidado é autenticado diretamente para assistir ao vídeo; ele não recebe acesso ao mapa, às gravações nem aos controles administrativos.
+No painel local, o administrador entra com `DASHBOARD_USER` e `DASHBOARD_PASSWORD`. No Pages, o login é feito pelo Supabase Auth. Selecione um drone, gere seu QR e compartilhe o link; o convidado só pode assistir ao fluxo correspondente.
 
-O link é um segredo bearer e permanece ativo até ser revogado ou substituído. No modo local Node.js, ele fica em memória e deixa de valer após reiniciar o servidor; com Supabase, o registro persiste no banco. A sessão de cada navegador expira após oito horas de inatividade. O token de acesso é enviado no fragmento do link (após `#`) para que não seja incluído na requisição inicial ao servidor. O QR usa o endereço aberto pelo administrador; para compartilhar por outro domínio, defina `PUBLIC_BASE_URL`. O endereço precisa ser alcançável pelos convidados e, fora de uma rede local confiável, deve usar HTTPS.
+No modo local, links e sessões ficam em memória e são invalidados ao reiniciar o painel. O token do QR fica no fragmento da URL. Para convidados externos, `PUBLIC_BASE_URL` precisa apontar para um endereço HTTPS público que encaminhe com segurança ao painel local; sem isso o QR usa `localhost` e só funciona no próprio computador.
 
 ## Supabase e Cloudflare Pages
 
-O frontend pode usar Supabase Auth e a Edge Function `vigia-api` para login administrativo, links QR e telemetria. O MediaMTX, a entrada RTMP, a reprodução HLS e os arquivos de gravação continuam exigindo um servidor de mídia separado; o Pages e as Edge Functions não substituem esse serviço.
+O frontend hospedado usa Supabase Auth e a Edge Function `vigia-api` para login administrativo e links QR. O Pages e as Edge Functions não iniciam processos no notebook nem substituem um servidor de mídia. O controle MediaMTX e a multitela operacional estão disponíveis no painel local.
 
 1. Configure `VITE_SUPABASE_URL` e `VITE_SUPABASE_PUBLISHABLE_KEY` nas variáveis de build do Cloudflare Pages. São valores públicos; nunca coloque a chave `service_role` ou uma secret key em variáveis `VITE_*`.
 2. No terminal do projeto, vincule o CLI ao projeto criado e aplique a migração:
@@ -40,16 +40,15 @@ O frontend pode usar Supabase Auth e a Edge Function `vigia-api` para login admi
    on conflict (user_id) do nothing;
    ```
 
-4. Configure `DJI_TELEMETRY_TOKEN` como secret da Edge Function no painel Supabase. Não use a chave publishable como proteção para a telemetria.
-5. Publique novamente o frontend no Pages. O login do painel nessa modalidade usa e-mail e senha do Supabase Auth.
+4. Publique novamente o frontend no Pages. O login hospedado usa e-mail e senha do Supabase Auth.
 
-O QR e a telemetria passam a ser persistidos no Supabase. O painel ainda precisa de um gateway MediaMTX acessível para que convidados assistam ao vídeo e administradores vejam gravações. A integração desse gateway não é fornecida pelo Supabase.
+O histórico já gravado na tabela `vigia_telemetry` é preservado, mas o aplicativo deixa de coletar/exibir telemetria. O vídeo no site Pages ainda exige um gateway MediaMTX/HLS público e autenticado; abrir a porta RTMP não conecta automaticamente esse gateway ao Pages.
 
 ## Iniciar no Windows sem Docker
 
-Requisitos: Node.js 22+ e PowerShell. Na primeira execução, o inicializador baixa o MediaMTX standalone do release oficial, verifica o SHA-256, compila o painel, inicia os dois serviços e abre o navegador.
+Requisitos: Node.js 22+ e PowerShell. Na primeira execução, o inicializador baixa o MediaMTX standalone do release oficial, verifica o SHA-256, compila o painel em modo local, inicia o painel local e abre o navegador. O modo local também é aplicado a convidados que entrem por um domínio configurado como `PUBLIC_BASE_URL`. O MediaMTX inicia pelo botão do painel depois de verificar as portas locais 1935, 8888 e 9997.
 
-1. Copie `.env.example` para `.env` e substitua os valores de exemplo por segredos aleatórios. A senha do painel precisa ter pelo menos 12 caracteres.
+1. Copie `.env.example` para `.env` e troque todos os valores `troque-...` por credenciais novas. A senha do painel precisa ter pelo menos 12 caracteres. Configure `RTMP_PUBLIC_HOST` com o nome No-IP para copiar destinos RTMP; configure `VITE_WHATSAPP_PHONE` com o número internacional, só dígitos, se quiser abrir uma conversa predeterminada.
 2. No PowerShell, na pasta do projeto, execute:
 
    ```powershell
@@ -58,9 +57,9 @@ Requisitos: Node.js 22+ e PowerShell. Na primeira execução, o inicializador ba
    powershell -ExecutionPolicy Bypass -File .\start-local.ps1
    ```
 
-3. Pressione `Ctrl+C` no PowerShell para encerrar o painel e o MediaMTX.
+3. Use **Testar portas e iniciar** no painel. O teste verifica somente portas locais; não confirma encaminhamento do roteador, CGNAT nem acesso externo. Pressione `Ctrl+C` no PowerShell para encerrar o painel e o MediaMTX.
 
-O MediaMTX é obtido do [release oficial](https://github.com/bluenviron/mediamtx/releases/tag/v1.22.1) e fica em `tools/`, ignorado pelo Git. Este modo é para desenvolvimento/teste local; para o controle DJI publicar de outra rede, o computador ainda precisa estar alcançável na rede e a porta RTMP roteada com segurança.
+O painel local fica vinculado a `127.0.0.1:3000`; HLS e API do MediaMTX ficam em loopback. A entrada RTMP escuta em TCP 1935. Para publicar de fora da rede, o computador ainda precisa de IP público alcançável e encaminhamento TCP 1935 no roteador. No modo Docker, o MediaMTX continua sendo gerenciado pelo Compose, não pelo botão local.
 
 ## Iniciar com Docker
 
@@ -71,42 +70,28 @@ Requisitos: Docker Desktop com Compose e Node.js 22+ (somente se quiser compilar
 3. Execute `docker compose up --build`.
 4. Abra `http://localhost:3000` e entre com `DASHBOARD_USER` e `DASHBOARD_PASSWORD`.
 
-Para compilar e executar o painel fora do Docker, rode `npm install`, `npm run build` e `npm start`; MediaMTX ainda precisa estar acessível em `127.0.0.1:8888`. Configure as mesmas variáveis do `.env` no ambiente do processo Node.
+Para compilar e executar o painel fora do Docker, rode `npm install`, `npm run build` e `npm start`. O controle de processo do botão é habilitado pelo inicializador Windows; no Docker, use `docker compose up --build`.
 
 ## Configuração RTMP no DJI Cloud Service
 
 No aplicativo/serviço DJI compatível com transmissão RTMP, informe o destino de publicação:
 
 ```text
-rtmp://<IP-ou-domínio-alcançável>:1935/mavic3t?token=<valor-de-DJI_RTMP_TOKEN>
+rtmp://<IP-ou-domínio-alcançável>:1935/<caminho-do-drone>?token=<DJI_RTMP_TOKEN>
 ```
 
-O DJI Cloud Service precisa permitir uma URL RTMP personalizada com query string para esse método de autenticação. Se a sua versão não aceitar esse formato, será necessário adaptar a autenticação ao método de publicação suportado antes de conectar o drone. Não coloque essa URL em páginas públicas nem compartilhe o token.
+Cada cartão fornece o caminho e permite copiar o destino completo após login no painel local. O token RTMP atual é compartilhado entre os caminhos configurados; proteja-o e rotacione-o se for exposto. O DJI Cloud Service precisa aceitar uma URL RTMP personalizada com query string.
 
-Em operação remota, o host precisa ser alcançável pelo serviço DJI e a porta RTMP precisa estar roteada. RTMP sem TLS expõe credenciais/conteúdo no caminho de rede: use uma rede privada/VPN ou uma terminação segura adequada; não exponha a porta diretamente à internet sem avaliar os controles de rede. O exemplo publica apenas `1935`; HLS e API do MediaMTX ficam internos ao Compose.
+Em operação remota, o host precisa ser alcançável pelo serviço DJI e a porta RTMP precisa estar roteada. RTMP sem TLS expõe credenciais/conteúdo no caminho de rede: avalie os controles com a TI antes de expor a porta à internet. O botão só testa disponibilidade local; não testa a rota pública.
 
-## Integração de telemetria
+## Multitela e compartilhamento
 
-Um serviço de integração autorizado pode enviar a última posição ao painel:
+Use **Adicionar drone** para criar um cartão e um caminho RTMP independente. A lista é armazenada no navegador local. A quantidade simultânea depende da CPU, memória e largura de banda do computador e da rede.
 
-```http
-POST /api/telemetry
-X-Telemetry-Token: <valor-de-DJI_TELEMETRY_TOKEN>
-Content-Type: application/json
-
-{
-  "latitude": -23.55052,
-  "longitude": -46.63331,
-  "altitude": 120,
-  "heading": 85,
-  "timestamp": "2026-12-19T15:00:00.000Z"
-}
-```
-
-`latitude` e `longitude` são obrigatórios. `altitude`, `heading` e `timestamp` são opcionais. A posição é considerada desatualizada após 60 segundos e fica apenas em memória neste MVP. O mapa usa uma grade local para não compartilhar a localização com serviços cartográficos de terceiros; uma camada cartográfica real exige tiles hospedados pela própria unidade ou por um provedor aprovado. Restrinja esse endpoint à integração autorizada e mantenha o token fora do navegador.
+O botão WhatsApp abre uma conversa com o link preenchido; o operador sempre confirma o envio. Com `VITE_WHATSAPP_PHONE` vazio, dispositivos compatíveis podem abrir o compartilhamento nativo com a imagem QR; no desktop, abre o WhatsApp para escolher o destinatário. Envio automático para um número exige integração oficial WhatsApp Business API, credenciais e configuração aprovadas.
 
 ## Gravações e configuração
 
-MediaMTX grava em `./recordings/mavic3t/` em segmentos de cinco minutos e apaga gravações com mais de sete dias. Ajuste `recordSegmentDuration` e `recordDeleteAfter` em `mediamtx.yml` conforme a política de retenção e o espaço disponível. Proteja a pasta de gravações e faça backups conforme as regras da unidade.
+MediaMTX grava em `./recordings/<caminho-do-drone>/` em segmentos de cinco minutos e apaga gravações com mais de sete dias. Ajuste `recordSegmentDuration` e `recordDeleteAfter` em `mediamtx.yml` conforme a política de retenção e o espaço disponível. Proteja a pasta de gravações e faça backups conforme as regras da unidade.
 
-Antes de produção, configure HTTPS para o painel, rotação de segredos, política de retenção aprovada e a integração oficial/compatível de telemetria. O login deste MVP usa uma conta de operador configurada por ambiente; ainda não há gestão de usuários, recuperação de senha ou integração com diretório corporativo.
+Antes de produção, configure um gateway HTTPS aprovado para os convidados, faça rotação de segredos e defina uma política de retenção. O painel local usa credenciais configuradas no `.env`; a hospedagem Pages usa Supabase Auth.

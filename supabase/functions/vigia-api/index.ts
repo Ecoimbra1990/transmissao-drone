@@ -2,7 +2,6 @@ import { createClient } from 'npm:@supabase/supabase-js@2';
 
 const supabaseUrl = Deno.env.get('SUPABASE_URL');
 const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY');
-const telemetryToken = Deno.env.get('DJI_TELEMETRY_TOKEN') ?? '';
 const publicBaseUrl = Deno.env.get('PUBLIC_BASE_URL') ?? '';
 const sessionLifetimeMs = 8 * 60 * 60 * 1000;
 
@@ -16,7 +15,7 @@ const supabase = createClient(supabaseUrl, serviceRoleKey, {
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, apikey, content-type, x-viewer-session, x-telemetry-token',
+  'Access-Control-Allow-Headers': 'authorization, apikey, content-type, x-viewer-session',
   'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
   'Cache-Control': 'no-store',
 };
@@ -206,56 +205,6 @@ async function handle(request: Request): Promise<Response> {
       return respond(204);
     }
     return respond(405, { error: 'Método não permitido.' });
-  }
-
-  if (path === '/api/status' && request.method === 'GET') {
-    if (!await adminFromRequest(request)) return respond(403, { error: 'Acesso restrito ao administrador.' });
-    const { data, error } = await supabase.from('vigia_telemetry')
-      .select('latitude, longitude, altitude, heading, recorded_at')
-      .order('received_at', { ascending: false }).limit(1).maybeSingle();
-    if (error) throw error;
-    const fresh = data && Date.now() - Date.parse(data.recorded_at) <= 60_000 ? data : null;
-    return respond(200, {
-      position: fresh && {
-        latitude: fresh.latitude,
-        longitude: fresh.longitude,
-        ...(fresh.altitude === null ? {} : { altitude: fresh.altitude }),
-        ...(fresh.heading === null ? {} : { heading: fresh.heading }),
-        timestamp: fresh.recorded_at,
-      },
-    });
-  }
-
-  if (path === '/api/telemetry' && request.method === 'POST') {
-    const suppliedToken = request.headers.get('x-telemetry-token') ?? '';
-    if (!telemetryToken || suppliedToken !== telemetryToken) {
-      return respond(401, { error: 'Token de telemetria inválido.' });
-    }
-    let position: Record<string, unknown>;
-    try {
-      position = await request.json();
-    } catch {
-      return respond(400, { error: 'Payload de telemetria inválido.' });
-    }
-    const { latitude, longitude, altitude, heading, timestamp } = position;
-    if (typeof latitude !== 'number' || latitude < -90 || latitude > 90
-      || typeof longitude !== 'number' || longitude < -180 || longitude > 180
-      || (altitude !== undefined && typeof altitude !== 'number')
-      || (heading !== undefined && (typeof heading !== 'number' || heading < 0 || heading >= 360))
-      || (timestamp !== undefined && (typeof timestamp !== 'string'
-        || !Number.isFinite(Date.parse(timestamp))
-        || Math.abs(Date.now() - Date.parse(timestamp)) > 60_000))) {
-      return respond(400, { error: 'Coordenadas ou horário de telemetria inválidos.' });
-    }
-    const { error } = await supabase.from('vigia_telemetry').insert({
-      latitude,
-      longitude,
-      ...(altitude === undefined ? {} : { altitude }),
-      ...(heading === undefined ? {} : { heading }),
-      recorded_at: timestamp ?? new Date().toISOString(),
-    });
-    if (error) throw error;
-    return respond(200, { received: true });
   }
 
   if (path === '/api/recordings') {

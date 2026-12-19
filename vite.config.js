@@ -8,7 +8,6 @@ export default defineConfig({
       output: {
         manualChunks(id) {
           if (id.includes('node_modules/hls.js')) return 'video';
-          if (id.includes('node_modules/leaflet')) return 'map';
         },
       },
     },

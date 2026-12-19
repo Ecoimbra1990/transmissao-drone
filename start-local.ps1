@@ -9,7 +9,6 @@ $archivePath = Join-Path $mediaTools $archiveName
 $archiveUrl = "https://github.com/bluenviron/mediamtx/releases/download/$mediaVersion/$archiveName"
 $archiveSha256 = '6E089BAB90E6BC95AC1493665935C27C6F0C317DF085785F14ED704C366B80A2'
 $appProcess = $null
-$mediaProcess = $null
 
 function Test-PortAvailable {
   param([int]$Port)
@@ -66,7 +65,7 @@ foreach ($line in Get-Content -LiteralPath $envFile) {
   }
 }
 
-$requiredSecrets = @('DASHBOARD_PASSWORD', 'DJI_RTMP_TOKEN', 'DJI_TELEMETRY_TOKEN', 'MTX_VIEWER_PASSWORD')
+$requiredSecrets = @('DASHBOARD_PASSWORD', 'DJI_RTMP_TOKEN', 'MTX_VIEWER_PASSWORD')
 foreach ($name in $requiredSecrets) {
   $value = [Environment]::GetEnvironmentVariable($name, 'Process')
   if ([string]::IsNullOrWhiteSpace($value) -or $value.StartsWith('troque-', [StringComparison]::OrdinalIgnoreCase)) {
@@ -83,8 +82,15 @@ $recordingsDir = $env:RECORDINGS_DIR
 if (!$recordingsDir) { $recordingsDir = Join-Path $root 'recordings' }
 $env:RECORDINGS_DIR = $recordingsDir
 $env:MTX_RECORDPATH = Join-Path $recordingsDir '%path\%Y-%m-%d_%H-%M-%S-%f'
+$env:HOST = '127.0.0.1'
+$env:MEDIA_CONTROL_ENABLED = 'true'
+$env:VITE_LOCAL_PANEL = 'true'
+$env:MEDIAMTX_EXECUTABLE = $mediaExe
+$env:MEDIAMTX_CONFIG = Join-Path $root 'mediamtx.yml'
+$env:MTX_HLSADDRESS = '127.0.0.1:8888'
+$env:MTX_APIADDRESS = '127.0.0.1:9997'
 
-foreach ($portToCheck in @($port, 1935, 8888)) {
+foreach ($portToCheck in @($port)) {
   if (!(Test-PortAvailable -Port $portToCheck)) {
     throw "A porta $portToCheck já está em uso. Feche o serviço que está usando essa porta e tente novamente."
   }
@@ -117,24 +123,27 @@ try {
   npm run build
   if ($LASTEXITCODE -ne 0) { throw 'Não foi possível compilar o painel.' }
 
-  Write-Host 'Iniciando MediaMTX e o painel. Pressione Ctrl+C para encerrar os dois.'
-  $mediaProcess = Start-Process -FilePath $mediaExe -ArgumentList ('"{0}"' -f (Join-Path $root 'mediamtx.yml')) -WorkingDirectory $root -NoNewWindow -PassThru
-  Wait-ForPort -Port 1935 -Process $mediaProcess -ServiceName 'MediaMTX'
+  Write-Host 'Iniciando o painel local. Use o botao do painel para testar as portas e iniciar o MediaMTX.'
   $appProcess = Start-Process -FilePath (Get-Command node).Source -ArgumentList 'server.js' -WorkingDirectory $root -NoNewWindow -PassThru
   Wait-ForPort -Port $port -Process $appProcess -ServiceName 'Painel web'
   Start-Process "http://localhost:$port"
   Write-Host "Painel pronto em http://localhost:$port"
 
-  while (!$appProcess.HasExited -and !$mediaProcess.HasExited) {
+  while (!$appProcess.HasExited) {
     Start-Sleep -Seconds 1
   }
-  if ($appProcess.HasExited) { throw 'O processo do painel foi encerrado.' }
-  if ($mediaProcess.HasExited) { throw 'O processo MediaMTX foi encerrado.' }
+  throw 'O processo do painel foi encerrado.'
 } finally {
-  foreach ($child in @($appProcess, $mediaProcess)) {
-    if ($null -ne $child -and !$child.HasExited) {
-      Stop-Process -Id $child.Id -ErrorAction SilentlyContinue
+  if ($null -ne $appProcess -and !$appProcess.HasExited) {
+    try {
+      $loginBody = @{ username = $env:DASHBOARD_USER; password = $env:DASHBOARD_PASSWORD } | ConvertTo-Json -Compress
+      $loginResponse = Invoke-WebRequest -Method Post -Uri "http://127.0.0.1:$port/api/login" -ContentType 'application/json' -Body $loginBody -UseBasicParsing
+      $sessionCookie = ($loginResponse.Headers['Set-Cookie'] -split ';')[0]
+      Invoke-WebRequest -Method Post -Uri "http://127.0.0.1:$port/api/media/stop" -Headers @{ Cookie = $sessionCookie } -UseBasicParsing | Out-Null
+    } catch {
+      Write-Warning 'Nao foi possivel pedir ao painel para encerrar o MediaMTX; confira se o processo foi encerrado.'
     }
+    Stop-Process -Id $appProcess.Id -ErrorAction SilentlyContinue
   }
   Pop-Location
 }

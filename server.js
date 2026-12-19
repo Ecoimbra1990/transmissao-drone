@@ -1,6 +1,8 @@
+import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { createReadStream } from 'node:fs';
-import { readdir, stat } from 'node:fs/promises';
+import { readdir, stat, access } from 'node:fs/promises';
+import { createServer as createTcpServer, createConnection } from 'node:net';
 import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { extname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,17 +12,23 @@ const root = fileURLToPath(new URL('.', import.meta.url));
 const publicDir = resolve(root, 'dist');
 const recordingsDir = resolve(process.env.RECORDINGS_DIR || join(root, 'recordings'));
 const port = Number(process.env.PORT || 3000);
+const host = process.env.HOST || '0.0.0.0';
+const mediaExecutable = resolve(process.env.MEDIAMTX_EXECUTABLE || join(root, 'tools', 'mediamtx', 'mediamtx.exe'));
+const mediaConfig = resolve(process.env.MEDIAMTX_CONFIG || join(root, 'mediamtx.yml'));
+const mediaPorts = [1935, 8888, 9997];
+const mediaControlEnabled = process.env.MEDIA_CONTROL_ENABLED === 'true';
 const sessionLifetime = 8 * 60 * 60 * 1000;
 const sessions = new Map();
 const loginAttempts = new Map();
-let activeViewerToken = null;
-let previousViewerToken = null;
+const activeViewerTokens = new Map();
+const viewerTokens = new Map();
+let mediaProcess = null;
+let mediaStartError = '';
 const viewerUser = process.env.MTX_VIEWER_USER || '';
 const viewerPassword = process.env.MTX_VIEWER_PASSWORD || '';
 const dashboardUser = process.env.DASHBOARD_USER || '';
 const dashboardPassword = process.env.DASHBOARD_PASSWORD || '';
 const rtmpToken = process.env.DJI_RTMP_TOKEN || '';
-const telemetryToken = process.env.DJI_TELEMETRY_TOKEN || '';
 const hlsOrigin = process.env.MTX_HLS_ORIGIN || 'http://127.0.0.1:8888';
 
 if (!dashboardUser || dashboardPassword.length < 12) {
@@ -28,9 +36,6 @@ if (!dashboardUser || dashboardPassword.length < 12) {
 }
 if (!rtmpToken || !viewerUser || !viewerPassword) {
   throw new Error('Configure DJI_RTMP_TOKEN, MTX_VIEWER_USER e MTX_VIEWER_PASSWORD antes de iniciar.');
-}
-if (!telemetryToken) {
-  throw new Error('Configure DJI_TELEMETRY_TOKEN antes de iniciar.');
 }
 if (!Number.isInteger(port) || port < 1 || port > 65535) {
   throw new Error('PORT deve ser uma porta válida.');
@@ -83,15 +88,19 @@ function sessionFrom(request) {
   return token;
 }
 
-function createSession(role) {
+function createSession(role, drone = null) {
   const token = randomBytes(32).toString('base64url');
-  sessions.set(token, { role, expiresAt: Date.now() + sessionLifetime });
+  sessions.set(token, {
+    role,
+    ...(drone ? { dronePath: drone.path, droneName: drone.name } : {}),
+    expiresAt: Date.now() + sessionLifetime,
+  });
   return token;
 }
 
-function revokeViewerSessions() {
+function revokeViewerSessions(dronePath) {
   for (const [token, session] of sessions) {
-    if (session.role === 'viewer') sessions.delete(token);
+    if (session.role === 'viewer' && (!dronePath || session.dronePath === dronePath)) sessions.delete(token);
   }
 }
 
@@ -125,6 +134,137 @@ async function readJson(request) {
 
 function compareSecret(candidate, expected) {
   return typeof candidate === 'string' && candidate.length <= 512 && safeEqual(candidate, expected);
+}
+
+function validDronePath(value) {
+  return typeof value === 'string' && /^[a-z0-9][a-z0-9_-]{0,31}$/.test(value);
+}
+
+function isMediaRunning() {
+  return Boolean(mediaProcess && mediaProcess.exitCode === null && mediaProcess.signalCode === null);
+}
+
+function waitForExit(child, timeoutMs) {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+  return new Promise((resolveExit) => {
+    const timer = setTimeout(() => {
+      child.removeListener('exit', onExit);
+      resolveExit();
+    }, timeoutMs);
+    function onExit() {
+      clearTimeout(timer);
+      resolveExit();
+    }
+    child.once('exit', onExit);
+  });
+}
+
+async function terminateMediaProcess(child) {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  child.kill();
+  await waitForExit(child, 1500);
+  if (child.exitCode === null && child.signalCode === null) {
+    child.kill();
+    await waitForExit(child, 1000);
+  }
+}
+
+function portAvailable(portNumber) {
+  return new Promise((resolvePort) => {
+    const probe = createTcpServer();
+    probe.once('error', () => resolvePort(false));
+    probe.listen(portNumber, '127.0.0.1', () => probe.close(() => resolvePort(true)));
+  });
+}
+
+function portListening(portNumber) {
+  return new Promise((resolvePort) => {
+    const probe = createConnection({ host: '127.0.0.1', port: portNumber });
+    probe.setTimeout(500);
+    probe.once('connect', () => {
+      probe.destroy();
+      resolvePort(true);
+    });
+    probe.once('error', () => resolvePort(false));
+    probe.once('timeout', () => {
+      probe.destroy();
+      resolvePort(false);
+    });
+  });
+}
+
+async function mediaPortStatus() {
+  return Promise.all(mediaPorts.map(async (portNumber) => ({
+    port: portNumber,
+    available: await portAvailable(portNumber),
+  })));
+}
+
+async function startMediaMtx() {
+  if (!mediaControlEnabled) {
+    const error = new Error('O MediaMTX é gerenciado fora do painel neste modo de execução.');
+    error.status = 503;
+    throw error;
+  }
+  if (isMediaRunning()) return;
+
+  const unavailablePorts = (await mediaPortStatus()).filter(({ available }) => !available);
+  if (unavailablePorts.length) {
+    const error = new Error(`Portas locais em uso: ${unavailablePorts.map(({ port: portNumber }) => portNumber).join(', ')}.`);
+    error.status = 409;
+    throw error;
+  }
+
+  try {
+    await access(mediaExecutable);
+    await access(mediaConfig);
+  } catch {
+    const error = new Error('MediaMTX ou sua configuração não foi encontrado. Execute novamente o inicializador local.');
+    error.status = 503;
+    throw error;
+  }
+
+  mediaStartError = '';
+  const child = spawn(mediaExecutable, [mediaConfig], {
+    cwd: root,
+    windowsHide: true,
+    stdio: 'inherit',
+    env: process.env,
+  });
+  mediaProcess = child;
+  let spawnFailure = false;
+  child.once('error', (error) => {
+    spawnFailure = true;
+    mediaStartError = error.message;
+    if (mediaProcess === child) mediaProcess = null;
+  });
+  child.once('exit', (code) => {
+    if (mediaProcess === child) mediaProcess = null;
+    if (code !== 0 && !shuttingDown) mediaStartError = `MediaMTX encerrou com código ${code ?? 'desconhecido'}.`;
+  });
+
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    if (spawnFailure || child.exitCode !== null || child.signalCode !== null) break;
+    const listening = await Promise.all(mediaPorts.map(portListening));
+    if (listening.every(Boolean)) return;
+    await new Promise((resolveDelay) => setTimeout(resolveDelay, 250));
+  }
+
+  if (!spawnFailure) await terminateMediaProcess(child);
+  if (mediaProcess === child) mediaProcess = null;
+  const error = new Error(mediaStartError || 'MediaMTX não abriu todas as portas necessárias (1935, 8888 e 9997).');
+  error.status = 503;
+  throw error;
+}
+
+async function stopMediaMtx() {
+  const child = mediaProcess;
+  if (!child || child.exitCode !== null) {
+    mediaProcess = null;
+    return;
+  }
+  await terminateMediaProcess(child);
+  if (mediaProcess === child) mediaProcess = null;
 }
 
 async function listRecordings(dir = recordingsDir) {
@@ -197,22 +337,28 @@ async function handle(request, response) {
     if (!credentials || typeof credentials !== 'object' || Array.isArray(credentials)) {
       return sendJson(response, 400, { error: 'Link inválido.' });
     }
-    if (!activeViewerToken || typeof credentials.token !== 'string'
-      || credentials.token.length > 512 || !safeEqual(credentials.token, activeViewerToken)) {
+    const viewer = typeof credentials.token === 'string' ? viewerTokens.get(credentials.token) : null;
+    if (!viewer || activeViewerTokens.get(viewer.path) !== credentials.token) {
       attempt.count += 1;
       loginAttempts.set(ip, attempt);
       return sendJson(response, 401, { error: 'Link inválido, revogado ou transmissão sem acesso liberado.' });
     }
     loginAttempts.delete(ip);
-    const token = createSession('viewer');
-    return sendJson(response, 200, { authenticated: true, role: 'viewer' }, {
+    const token = createSession('viewer', viewer);
+    return sendJson(response, 200, {
+      authenticated: true, role: 'viewer', dronePath: viewer.path, droneName: viewer.name,
+    }, {
       'Set-Cookie': `session=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${sessionLifetime / 1000}${secureCookie}`,
     });
   }
 
   if (pathname === '/api/session' && request.method === 'GET') {
     return sessionToken
-      ? sendJson(response, 200, { authenticated: true, role: currentSession.role })
+      ? sendJson(response, 200, {
+        authenticated: true,
+        role: currentSession.role,
+        ...(currentSession.dronePath ? { dronePath: currentSession.dronePath, droneName: currentSession.droneName } : {}),
+      })
       : sendJson(response, 401, { error: 'Sessão encerrada.' });
   }
 
@@ -223,30 +369,84 @@ async function handle(request, response) {
     });
   }
 
+  if (pathname === '/api/media/status' && request.method === 'GET') {
+    if (currentSession?.role !== 'admin') return sendJson(response, sessionToken ? 403 : 401, { error: 'Acesso restrito ao administrador.' });
+    return sendJson(response, 200, {
+      controlEnabled: mediaControlEnabled,
+      running: isMediaRunning(),
+      ports: await mediaPortStatus(),
+    });
+  }
+
+  if (pathname === '/api/media/start' && request.method === 'POST') {
+    if (currentSession?.role !== 'admin') return sendJson(response, sessionToken ? 403 : 401, { error: 'Acesso restrito ao administrador.' });
+    try {
+      await startMediaMtx();
+      return sendJson(response, 200, { running: true, ports: mediaPorts });
+    } catch (error) {
+      return sendJson(response, error.status || 500, { error: error.message || 'Não foi possível iniciar o MediaMTX.' });
+    }
+  }
+
+  if (pathname === '/api/media/stop' && request.method === 'POST') {
+    if (currentSession?.role !== 'admin') return sendJson(response, sessionToken ? 403 : 401, { error: 'Acesso restrito ao administrador.' });
+    await stopMediaMtx();
+    return sendJson(response, 200, { running: false });
+  }
+
+  if (pathname === '/api/stream-config' && request.method === 'GET') {
+    if (currentSession?.role !== 'admin') return sendJson(response, sessionToken ? 403 : 401, { error: 'Acesso restrito ao administrador.' });
+    return sendJson(response, 200, {
+      rtmpHost: process.env.RTMP_PUBLIC_HOST || '127.0.0.1',
+      rtmpPort: 1935,
+      rtmpToken,
+    });
+  }
+
   if (pathname === '/api/access-link') {
     if (!sessionToken) return sendJson(response, 401, { error: 'Sessão encerrada.' });
     if (currentSession.role !== 'admin') return sendJson(response, 403, { error: 'Apenas o administrador pode gerenciar o link.' });
-    if (request.method === 'GET') return sendJson(response, 200, { token: activeViewerToken, baseUrl: shareBaseUrl });
+    const dronePath = url.searchParams.get('dronePath') || 'mavic3t';
+    if (!validDronePath(dronePath)) return sendJson(response, 400, { error: 'Identificador de drone inválido.' });
+    if (request.method === 'GET') {
+      const token = activeViewerTokens.get(dronePath) || null;
+      const drone = token ? viewerTokens.get(token) : null;
+      return sendJson(response, 200, {
+        token, baseUrl: shareBaseUrl, dronePath,
+        droneName: drone?.name || dronePath,
+      });
+    }
     if (request.method === 'POST') {
+      let payload = {};
       if (request.headers['content-type']?.includes('application/json')) {
         try {
-          await readJson(request);
+          payload = await readJson(request);
         } catch {
           return sendJson(response, 400, { error: 'Solicitação inválida.' });
         }
       }
+      const requestedPath = payload.dronePath || dronePath;
+      const requestedName = typeof payload.droneName === 'string' ? payload.droneName.trim().slice(0, 60) : requestedPath;
+      if (!validDronePath(requestedPath) || !requestedName) return sendJson(response, 400, { error: 'Identificação do drone inválida.' });
+      const previousToken = activeViewerTokens.get(requestedPath);
+      if (previousToken) viewerTokens.delete(previousToken);
       let nextToken;
       do {
         nextToken = randomBytes(32).toString('base64url');
-      } while (nextToken === previousViewerToken);
-      previousViewerToken = nextToken;
-      activeViewerToken = nextToken;
-      revokeViewerSessions();
-      return sendJson(response, 200, { token: activeViewerToken, baseUrl: shareBaseUrl });
+      } while (viewerTokens.has(nextToken));
+      const drone = { path: requestedPath, name: requestedName };
+      activeViewerTokens.set(requestedPath, nextToken);
+      viewerTokens.set(nextToken, drone);
+      revokeViewerSessions(requestedPath);
+      return sendJson(response, 200, {
+        token: nextToken, baseUrl: shareBaseUrl, dronePath: requestedPath, droneName: requestedName,
+      });
     }
     if (request.method === 'DELETE') {
-      activeViewerToken = null;
-      revokeViewerSessions();
+      const token = activeViewerTokens.get(dronePath);
+      if (token) viewerTokens.delete(token);
+      activeViewerTokens.delete(dronePath);
+      revokeViewerSessions(dronePath);
       return sendJson(response, 204, null);
     }
     return sendJson(response, 405, { error: 'Método não permitido.' });
@@ -260,14 +460,14 @@ async function handle(request, response) {
       response.writeHead(401).end();
       return;
     }
-    if (auth.action === 'publish' && auth.protocol === 'rtmp' && auth.path === 'mavic3t') {
+    if (auth.action === 'publish' && auth.protocol === 'rtmp' && validDronePath(auth.path)) {
       const query = new URLSearchParams(auth.query || '');
       if (compareSecret(query.get('token'), rtmpToken)) {
         response.writeHead(200).end();
         return;
       }
     }
-    if (auth.action === 'read' && auth.path === 'mavic3t'
+    if (auth.action === 'read' && validDronePath(auth.path)
       && compareSecret(auth.user, viewerUser) && compareSecret(auth.password, viewerPassword)) {
       response.writeHead(200).end();
       return;
@@ -276,42 +476,8 @@ async function handle(request, response) {
     return;
   }
 
-  if (pathname === '/api/telemetry' && request.method === 'POST') {
-    if (!compareSecret(request.headers['x-telemetry-token'], telemetryToken)) {
-      return sendJson(response, 401, { error: 'Token de telemetria inválido.' });
-    }
-    let position;
-    try {
-      position = await readJson(request);
-    } catch {
-      return sendJson(response, 400, { error: 'Payload de telemetria inválido.' });
-    }
-    const { latitude, longitude, altitude, heading, timestamp } = position;
-    if (!Number.isFinite(latitude) || latitude < -90 || latitude > 90
-      || !Number.isFinite(longitude) || longitude < -180 || longitude > 180
-      || (altitude !== undefined && !Number.isFinite(altitude))
-      || (heading !== undefined && (!Number.isFinite(heading) || heading < 0 || heading >= 360))
-      || (timestamp !== undefined && (typeof timestamp !== 'string'
-        || !Number.isFinite(Date.parse(timestamp))
-        || Math.abs(Date.now() - Date.parse(timestamp)) > 60_000))) {
-      return sendJson(response, 400, { error: 'Coordenadas ou horário de telemetria inválidos.' });
-    }
-    globalThis.latestPosition = {
-      latitude, longitude, ...(altitude === undefined ? {} : { altitude }),
-      ...(heading === undefined ? {} : { heading }), timestamp: timestamp || new Date().toISOString(),
-    };
-    return sendJson(response, 200, { received: true });
-  }
-
   if (pathname.startsWith('/api/') || pathname.startsWith('/live/') || pathname.startsWith('/recordings/')) {
     if (!sessionToken) return sendJson(response, 401, { error: 'Sessão encerrada.' });
-  }
-
-  if (pathname === '/api/status' && request.method === 'GET') {
-    if (currentSession?.role !== 'admin') return sendJson(response, 403, { error: 'Acesso restrito ao administrador.' });
-    const position = globalThis.latestPosition;
-    const freshPosition = position && Date.now() - Date.parse(position.timestamp) <= 60_000 ? position : null;
-    return sendJson(response, 200, { position: freshPosition });
   }
 
   if (pathname === '/api/recordings' && request.method === 'GET') {
@@ -325,8 +491,14 @@ async function handle(request, response) {
 
   if (pathname.startsWith('/live/') && request.method === 'GET') {
     const streamPath = pathname.slice('/live/'.length);
-    if (!/^mavic3t\/[A-Za-z0-9._/-]+$/.test(streamPath) || streamPath.includes('..')) {
+    const [dronePath, ...segments] = streamPath.split('/');
+    if (!validDronePath(dronePath) || segments.length === 0
+      || !segments.every((segment) => /^[A-Za-z0-9._-]+$/.test(segment))
+      || streamPath.includes('..')) {
       return sendJson(response, 404, { error: 'Transmissão não encontrada.' });
+    }
+    if (currentSession.role === 'viewer' && currentSession.dronePath !== dronePath) {
+      return sendJson(response, 403, { error: 'Esta sessão não tem acesso a essa transmissão.' });
     }
     try {
       const upstream = await fetch(`${hlsOrigin}/${streamPath}${url.search}`, {
@@ -397,12 +569,25 @@ async function handle(request, response) {
   }
 }
 
-createServer((request, response) => {
+const server = createServer((request, response) => {
   handle(request, response).catch((error) => {
     console.error('Falha ao processar solicitação:', error);
     if (!response.headersSent) sendJson(response, 500, { error: 'Erro interno do servidor.' });
     else response.destroy();
   });
-}).listen(port, '0.0.0.0', () => {
+});
+
+server.listen(port, host, () => {
   console.log(`Vigia disponível na porta ${port}.`);
 });
+
+let shuttingDown = false;
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.on(signal, async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    await stopMediaMtx();
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(1), 5000).unref();
+  });
+}

@@ -49,10 +49,11 @@ before(async () => {
       DASHBOARD_USER: 'unit-test',
       DASHBOARD_PASSWORD: 'a-test-password-long-enough',
       DJI_RTMP_TOKEN: 'test-rtmp-token',
-      DJI_TELEMETRY_TOKEN: 'test-telemetry-token',
       MTX_VIEWER_USER: 'test-viewer',
       MTX_VIEWER_PASSWORD: 'test-viewer-password',
       MTX_HLS_ORIGIN: 'http://127.0.0.1:1',
+      MEDIA_CONTROL_ENABLED: 'true',
+      MEDIAMTX_EXECUTABLE: `${process.cwd()}\\missing-mediamtx.exe`,
       PUBLIC_BASE_URL: '',
       RECORDINGS_DIR: `${process.cwd()}\\test-recordings`,
     },
@@ -81,7 +82,7 @@ test('protege o painel, autentica e encerra a sessão', async () => {
   const homepage = await api('/');
   assert.equal(homepage.status, 200);
   assert.match(await homepage.text(), /Vigia/);
-  assert.equal((await api('/api/status')).status, 401);
+  assert.equal((await api('/api/media/status')).status, 401);
   const badLogin = await api('/api/login', {
     method: 'POST',
     body: JSON.stringify({ username: 'unit-test', password: 'wrong-password' }),
@@ -95,58 +96,45 @@ test('protege o painel, autentica e encerra a sessão', async () => {
   assert.equal(login.status, 200);
   cookie = login.headers.get('set-cookie').split(';')[0];
 
-  assert.equal((await api('/api/status', { authenticated: true })).status, 200);
+  assert.equal((await api('/api/media/status', { authenticated: true })).status, 200);
+  assert.equal((await api('/api/media/start', { method: 'POST' })).status, 401);
   const logout = await api('/api/logout', { method: 'POST', authenticated: true });
   assert.equal(logout.status, 204);
   cookie = '';
-  assert.equal((await api('/api/status')).status, 401);
+  assert.equal((await api('/api/media/status')).status, 401);
 });
 
 test('valida a origem RTMP e bloqueia publicação sem token', async () => {
   const authorized = await api('/api/media-auth', {
     method: 'POST',
-    body: JSON.stringify({ action: 'publish', protocol: 'rtmp', path: 'mavic3t', query: 'token=test-rtmp-token' }),
+    body: JSON.stringify({ action: 'publish', protocol: 'rtmp', path: 'drone-2', query: 'token=test-rtmp-token' }),
   });
   assert.equal(authorized.status, 200);
 
   const unauthorized = await api('/api/media-auth', {
     method: 'POST',
-    body: JSON.stringify({ action: 'publish', protocol: 'rtmp', path: 'mavic3t', query: 'token=wrong' }),
+    body: JSON.stringify({ action: 'publish', protocol: 'rtmp', path: 'drone-2', query: 'token=wrong' }),
   });
   assert.equal(unauthorized.status, 401);
+  const invalidPath = await api('/api/media-auth', {
+    method: 'POST',
+    body: JSON.stringify({ action: 'publish', protocol: 'rtmp', path: '../admin', query: 'token=test-rtmp-token' }),
+  });
+  assert.equal(invalidPath.status, 401);
 });
 
-test('aceita telemetria válida e rejeita coordenadas/horários inválidos', async () => {
+test('exibe o status do MediaMTX apenas para o administrador e remove a API de telemetria', async () => {
   await signIn();
-  const badToken = await api('/api/telemetry', {
-    method: 'POST',
-    headers: { 'X-Telemetry-Token': 'wrong' },
-    body: JSON.stringify({ latitude: -23.55, longitude: -46.63 }),
-  });
-  assert.equal(badToken.status, 401);
-
-  const valid = await api('/api/telemetry', {
-    method: 'POST',
-    headers: { 'X-Telemetry-Token': 'test-telemetry-token' },
-    body: JSON.stringify({ latitude: -23.55, longitude: -46.63 }),
-  });
-  assert.equal(valid.status, 200);
-  const status = await api('/api/status', { authenticated: true });
-  assert.deepEqual((await status.json()).position.latitude, -23.55);
-
-  const badCoordinates = await api('/api/telemetry', {
-    method: 'POST',
-    headers: { 'X-Telemetry-Token': 'test-telemetry-token' },
-    body: JSON.stringify({ latitude: 120, longitude: 0 }),
-  });
-  assert.equal(badCoordinates.status, 400);
-
-  const futurePosition = await api('/api/telemetry', {
-    method: 'POST',
-    headers: { 'X-Telemetry-Token': 'test-telemetry-token' },
-    body: JSON.stringify({ latitude: 0, longitude: 0, timestamp: '2099-01-01T00:00:00Z' }),
-  });
-  assert.equal(futurePosition.status, 400);
+  const status = await api('/api/media/status', { authenticated: true });
+  assert.equal(status.status, 200);
+  const body = await status.json();
+  assert.equal(body.controlEnabled, true);
+  assert.equal(body.running, false);
+  assert.deepEqual(body.ports.map(({ port }) => port), [1935, 8888, 9997]);
+  const start = await api('/api/media/start', { method: 'POST', authenticated: true });
+  assert.equal(start.status, body.ports.every(({ available }) => available) ? 503 : 409);
+  assert.match((await start.json()).error, /MediaMTX|Portas locais/);
+  assert.equal((await api('/api/telemetry', { method: 'POST', authenticated: true })).status, 404);
 });
 
 test('autoriza leitura do stream somente com credencial interna', async () => {
@@ -199,7 +187,7 @@ test('QR link libera somente o vídeo e pode ser revogado', async () => {
   });
   assert.equal(viewerLogin.status, 200);
   const viewerCookie = viewerLogin.headers.get('set-cookie').split(';')[0];
-  assert.equal((await api('/api/status', { cookie: viewerCookie })).status, 403);
+  assert.equal((await api('/api/media/status', { cookie: viewerCookie })).status, 403);
   assert.equal((await api('/api/recordings', { cookie: viewerCookie })).status, 403);
   assert.equal((await api('/live/mavic3t/index.m3u8', { cookie: viewerCookie })).status, 502);
   assert.equal((await api('/api/access-link', { cookie: viewerCookie })).status, 403);
@@ -223,4 +211,27 @@ test('QR link libera somente o vídeo e pode ser revogado', async () => {
     method: 'POST',
     body: JSON.stringify({ token: secondLink.token }),
   })).status, 401);
+});
+
+test('QR por drone restringe o convidado à transmissão selecionada', async () => {
+  await signIn();
+  const generated = await api('/api/access-link?dronePath=drone-2', {
+    method: 'POST',
+    body: JSON.stringify({ dronePath: 'drone-2', droneName: 'Drone 2' }),
+    authenticated: true,
+  });
+  assert.equal(generated.status, 200);
+  const share = await generated.json();
+  assert.equal(share.dronePath, 'drone-2');
+
+  const login = await api('/api/viewer-link-login', {
+    method: 'POST',
+    body: JSON.stringify({ token: share.token }),
+  });
+  assert.equal(login.status, 200);
+  const viewerCookie = login.headers.get('set-cookie').split(';')[0];
+  const session = await api('/api/session', { cookie: viewerCookie });
+  assert.equal((await session.json()).dronePath, 'drone-2');
+  assert.equal((await api('/live/mavic3t/index.m3u8', { cookie: viewerCookie })).status, 403);
+  assert.equal((await api('/live/drone-2/index.m3u8', { cookie: viewerCookie })).status, 502);
 });
