@@ -441,8 +441,6 @@ function startDroneVideo(drone) {
     const hls = new Hls({ lowLatencyMode: true });
     player.hls = hls;
     hls.attachMedia(video);
-    if (supabaseEnabled) refreshCloudPlayer(drone, player, tile, placeholder);
-    else hls.loadSource(streamUrl);
     hls.on(Hls.Events.MANIFEST_PARSED, () => {
       placeholder.classList.add('hidden');
       tile.querySelector('.video-live-tag').classList.add('visible');
@@ -459,10 +457,15 @@ function startDroneVideo(drone) {
         clearTimeout(player.retryTimer);
         player.retryTimer = setTimeout(() => {
           if (supabaseEnabled) refreshCloudPlayer(drone, player, tile, placeholder);
-          else hls.startLoad();
+          else {
+            hls.loadSource(streamUrl);
+            hls.startLoad();
+          }
         }, 5000);
       }
     });
+    if (supabaseEnabled) refreshCloudPlayer(drone, player, tile, placeholder);
+    else hls.loadSource(streamUrl);
   } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
     if (supabaseEnabled) refreshCloudPlayer(drone, player, tile, placeholder);
     else video.src = streamUrl;
