@@ -182,6 +182,10 @@ test('rota de QR /watch entrega o app e arquivos ausentes continuam 404', async 
   assert.match(watchPage.headers.get('content-type'), /text\/html/);
   assert.match(await watchPage.text(), /id="app"/);
 
+  const favicon = await api('/favicon.ico');
+  assert.equal(favicon.status, 200);
+  assert.match(favicon.headers.get('content-type'), /image\/svg\+xml/);
+
   const missingAsset = await api('/assets/missing-file.js');
   assert.equal(missingAsset.status, 404);
 });
