@@ -24,6 +24,14 @@ let clockTimer;
 let authTimer;
 
 app.innerHTML = `
+  <main class="viewer-entry hidden" id="viewer-entry" aria-live="polite">
+    <section class="viewer-entry-card">
+      <span class="live-dot"></span>
+      <h1 id="viewer-entry-title">Abrindo transmissão</h1>
+      <p id="viewer-entry-message">Validando o acesso...</p>
+    </section>
+  </main>
+
   <main class="login-screen" id="login-screen">
     <section class="login-card">
       <a class="brand brand-login" href="#" aria-label="Vigia">
@@ -568,6 +576,7 @@ async function displayAccessLink({ token, baseUrl, droneName }) {
   if (!hasLink) return;
 
   const shareUrl = new URL(baseUrl || window.location.origin);
+  shareUrl.pathname = '/watch';
   shareUrl.hash = `watch=${token}`;
   activeShareUrl = shareUrl.toString();
   document.querySelector('#share-link').textContent = activeShareUrl;
@@ -820,17 +829,30 @@ document.querySelectorAll('.nav-link').forEach((link) => {
 async function initializeAccess() {
   const fragment = new URLSearchParams(window.location.hash.slice(1));
   const shareToken = fragment.get('watch');
-  if (shareToken) {
+  const isViewerRoute = window.location.pathname.replace(/\/+$/, '') === '/watch';
+  if (shareToken || isViewerRoute) {
+    const viewerEntry = document.querySelector('#viewer-entry');
+    const viewerEntryTitle = document.querySelector('#viewer-entry-title');
+    const viewerEntryMessage = document.querySelector('#viewer-entry-message');
+    loginScreen.classList.add('hidden');
+    viewerEntry.classList.remove('hidden');
+    if (!shareToken) {
+      viewerEntryTitle.textContent = 'Link de transmissão incompleto';
+      viewerEntryMessage.textContent = 'Solicite um novo QR code ao operador.';
+      return;
+    }
     history.replaceState(null, '', `${window.location.pathname}${window.location.search}`);
     try {
       const session = await request('/api/viewer-link-login', {
         method: 'POST',
         body: JSON.stringify({ token: shareToken }),
       });
+      viewerEntry.classList.add('hidden');
       showDashboard(session.role, session);
       return;
     } catch (error) {
-      document.querySelector('#share-error').textContent = error.message;
+      viewerEntryTitle.textContent = 'Não foi possível abrir a transmissão';
+      viewerEntryMessage.textContent = error.message;
       return;
     }
   }

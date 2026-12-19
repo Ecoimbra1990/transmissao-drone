@@ -4,6 +4,11 @@ body{margin:0;min-width:320px;min-height:100vh}
 button,input{font:inherit}
 button,a{-webkit-tap-highlight-color:transparent}
 .hidden{display:none!important}
+.viewer-entry{display:grid;place-items:center;min-height:100vh;padding:24px;background:var(--bg);color:#e8ede8}
+.viewer-entry-card{width:min(420px,100%);padding:28px;border:1px solid var(--border);border-radius:10px;background:var(--panel);text-align:center}
+.viewer-entry-card .live-dot{margin-bottom:12px}
+.viewer-entry-card h1{margin:8px 0;color:#e8ede8;font-size:20px}
+.viewer-entry-card p{margin:0;color:var(--muted);font-size:13px;line-height:1.6}
 .login-screen{display:grid;grid-template-columns:minmax(400px,46%) 1fr;min-height:100vh;background:#f4f6f1;color:#18221b}
 .login-card{width:min(410px,calc(100% - 48px));margin:auto;padding:30px 0}
 .brand{display:flex;align-items:center;gap:10px;color:#eff4ed;text-decoration:none;font-family:'Segoe UI',Arial,sans-serif;font-size:19px;font-weight:700;letter-spacing:1.6px}

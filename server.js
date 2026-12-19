@@ -662,7 +662,9 @@ async function handle(request, response) {
   if (pathname.startsWith('/api/')) return sendJson(response, 404, { error: 'Rota não encontrada.' });
   if (request.method !== 'GET' && request.method !== 'HEAD') return sendJson(response, 405, { error: 'Método não permitido.' });
 
-  const requestedFile = pathname === '/' ? 'index.html' : decodeURIComponent(pathname.slice(1));
+  const requestedFile = pathname === '/' || pathname === '/watch' || pathname === '/watch/'
+    ? 'index.html'
+    : decodeURIComponent(pathname.slice(1));
   const fullPath = resolve(publicDir, requestedFile);
   if (!fullPath.startsWith(`${publicDir}${sep}`) && fullPath !== join(publicDir, 'index.html')) {
     return sendJson(response, 404, { error: 'Arquivo não encontrado.' });

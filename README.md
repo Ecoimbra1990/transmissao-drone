@@ -15,7 +15,7 @@ Cada drone usa um caminho RTMP seguro (por exemplo, `mavic3t` ou `drone-2`). O p
 
 ### Acesso do administrador e dos convidados
 
-No painel local, o administrador entra com `DASHBOARD_USER` e `DASHBOARD_PASSWORD`. Selecione um drone, gere seu QR e compartilhe o link; o convidado só pode assistir ao fluxo correspondente.
+No painel local, o administrador entra com `DASHBOARD_USER` e `DASHBOARD_PASSWORD`. Selecione um drone, gere seu QR e compartilhe o link; o QR abre diretamente a rota de visualização `/watch`, sem pedir login do portal. O convidado só pode assistir ao fluxo correspondente.
 
 No modo local, links e sessões ficam em memória e são invalidados ao reiniciar o painel. O token do QR fica no fragmento da URL. Para convidados externos, configure `PUBLIC_BASE_URL` com o endereço HTTPS público do notebook; sem isso o QR usa `localhost` e só funciona no próprio computador.
 

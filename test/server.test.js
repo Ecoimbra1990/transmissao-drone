@@ -113,6 +113,16 @@ before(async () => {
   throw new Error('Servidor de teste não iniciou.');
 });
 
+test('rota de QR /watch entrega o app e arquivos ausentes continuam 404', async () => {
+  const watchPage = await api('/watch');
+  assert.equal(watchPage.status, 200);
+  assert.match(watchPage.headers.get('content-type'), /text\/html/);
+  assert.match(await watchPage.text(), /id="app"/);
+
+  const missingAsset = await api('/assets/missing-file.js');
+  assert.equal(missingAsset.status, 404);
+});
+
 after(async () => {
   if (serverProcess && serverProcess.exitCode === null) {
     const exited = once(serverProcess, 'exit');
