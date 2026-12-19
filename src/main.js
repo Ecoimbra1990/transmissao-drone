@@ -1,6 +1,14 @@
 import Hls from 'hls.js/dist/hls.light.mjs';
 import QRCode from 'qrcode';
-import { localPanel, supabase, supabaseEnabled, supabasePublishableKey, supabaseUrl, whatsappPhone } from './supabase.js';
+import {
+  localPanel,
+  mediaGatewayUrl,
+  supabase,
+  supabaseEnabled,
+  supabasePublishableKey,
+  supabaseUrl,
+  whatsappPhone,
+} from './supabase.js';
 import './style.css';
 
 const app = document.querySelector('#app');
@@ -128,7 +136,7 @@ app.innerHTML = `
           <button class="button button-secondary hidden" id="add-drone-button" type="button">Adicionar drone</button>
         </div>
         <div class="drone-grid" id="drone-grid"></div>
-        <p class="remote-media-notice hidden" id="remote-media-notice">O controle e a reprodução MediaMTX estão disponíveis no painel local do computador servidor.</p>
+        <p class="remote-media-notice hidden" id="remote-media-notice">O MediaMTX é iniciado no notebook; esta página recebe o vídeo pelo gateway HTTPS.</p>
       </section>
 
       <section class="panel recordings-panel" id="gravacoes">
@@ -237,6 +245,24 @@ function saveDrones() {
   }
 }
 
+async function saveDrone(drone) {
+  if (supabaseEnabled) {
+    await request('/api/streams', {
+      method: 'POST',
+      body: JSON.stringify(drone),
+    });
+    return;
+  }
+  if (!saveDrones()) throw new Error('Não foi possível salvar a lista de drones neste navegador.');
+}
+
+async function loadCloudDrones() {
+  const { streams } = await request('/api/streams');
+  droneList = streams;
+  renderDroneTiles('admin');
+  await loadAccessLink();
+}
+
 function currentShareDrone() {
   return droneList.find((drone) => drone.path === document.querySelector('#share-drone-select').value)
     || droneList[0]
@@ -247,7 +273,7 @@ function renderDroneTiles(role) {
   const visibleDrones = role === 'viewer' && activeViewerDrone ? [activeViewerDrone] : droneList;
   const grid = document.querySelector('#drone-grid');
   document.querySelector('#drone-count').textContent = String(visibleDrones.length);
-  document.querySelector('#add-drone-button').classList.toggle('hidden', role !== 'admin' || !localPanel);
+  document.querySelector('#add-drone-button').classList.toggle('hidden', role !== 'admin');
   document.querySelector('#remote-media-notice').classList.toggle('hidden', localPanel);
 
   grid.innerHTML = visibleDrones.map((drone) => `
@@ -255,7 +281,7 @@ function renderDroneTiles(role) {
       <div class="drone-tile-heading">
         <div>
           <span class="eyebrow">RTMP / HLS</span>
-          ${role === 'admin' && localPanel
+          ${role === 'admin'
             ? `<input class="drone-name-input" data-drone-name="${escapeHtml(drone.path)}" value="${escapeHtml(drone.name)}" aria-label="Nome do drone">`
             : `<h3>${escapeHtml(drone.name)}</h3>`}
           <code>/${escapeHtml(drone.path)}</code>
@@ -266,11 +292,13 @@ function renderDroneTiles(role) {
         <video class="drone-video" controls autoplay muted playsinline></video>
         <div class="video-placeholder">
           <div class="signal-icon">◉</div><strong>Aguardando transmissão</strong>
-          <span>${supabaseEnabled ? 'O gateway MediaMTX ainda não está conectado ao Pages.' : 'Inicie o MediaMTX e publique o RTMP para este caminho.'}</span>
+          <span>${supabaseEnabled
+            ? (mediaGatewayUrl ? 'Aguardando o fluxo RTMP no gateway de vídeo.' : 'Configure o gateway HTTPS nas variáveis do Cloudflare Pages.')
+            : 'Inicie o MediaMTX e publique o RTMP para este caminho.'}</span>
         </div>
         <span class="video-live-tag"><i></i> AO VIVO</span>
       </div>
-      ${role === 'admin' && localPanel ? `
+      ${role === 'admin' ? `
         <div class="drone-tile-actions">
           <button class="button button-secondary" data-copy-rtmp="${escapeHtml(drone.path)}" type="button">Copiar destino RTMP</button>
           <button class="button button-secondary" data-remove-drone="${escapeHtml(drone.path)}" type="button">Remover</button>
@@ -279,8 +307,6 @@ function renderDroneTiles(role) {
 
   const select = document.querySelector('#share-drone-select');
   const selectedPath = select.value;
-  select.classList.toggle('hidden', supabaseEnabled);
-  document.querySelector('.share-drone-label').classList.toggle('hidden', supabaseEnabled);
   select.innerHTML = droneList.map((drone) =>
     `<option value="${escapeHtml(drone.path)}">${escapeHtml(drone.name)}</option>`).join('');
   if (droneList.some((drone) => drone.path === selectedPath)) select.value = selectedPath;
@@ -313,7 +339,13 @@ function showDashboard(role, session = {}) {
   if (role === 'admin') {
     loadRecordings();
     recordingTimer = setInterval(loadRecordings, 30_000);
-    loadAccessLink();
+    if (supabaseEnabled) {
+      loadCloudDrones().catch((error) => {
+        document.querySelector('#share-feedback').textContent = error.message;
+      });
+    } else {
+      loadAccessLink();
+    }
     if (localPanel) {
       loadMediaStatus();
       mediaTimer = setInterval(loadMediaStatus, 5000);
@@ -350,6 +382,7 @@ function setTime() {
 function stopVideoPlayers() {
   for (const player of hlsPlayers.values()) {
     clearTimeout(player.retryTimer);
+    clearTimeout(player.ticketTimer);
     player.hls?.destroy();
     player.video.pause();
     player.video.removeAttribute('src');
@@ -358,19 +391,58 @@ function stopVideoPlayers() {
   hlsPlayers.clear();
 }
 
+async function getCloudStreamUrl(dronePath) {
+  if (!mediaGatewayUrl) throw new Error('Configure VITE_MEDIA_GATEWAY_URL no Cloudflare Pages.');
+  const { ticket, gatewayUrl } = await request('/api/stream-ticket', {
+    method: 'POST',
+    body: JSON.stringify({ dronePath }),
+  });
+  const url = new URL(`/live/${encodeURIComponent(dronePath)}/index.m3u8`, gatewayUrl || mediaGatewayUrl);
+  url.searchParams.set('ticket', ticket);
+  return url.toString();
+}
+
+async function refreshCloudPlayer(drone, player, tile, placeholder) {
+  if (player.refreshing) return;
+  player.refreshing = true;
+  try {
+    const streamUrl = await getCloudStreamUrl(drone.path);
+    if (!hlsPlayers.has(drone.path)) return;
+    if (player.hls) player.hls.loadSource(streamUrl);
+    else player.video.src = streamUrl;
+    clearTimeout(player.ticketTimer);
+    player.ticketTimer = setTimeout(
+      () => refreshCloudPlayer(drone, player, tile, placeholder),
+      20 * 60_000,
+    );
+  } catch (error) {
+    placeholder.classList.remove('hidden');
+    tile.querySelector('[data-feed-state]').textContent = error.message;
+    clearTimeout(player.retryTimer);
+    player.retryTimer = setTimeout(
+      () => refreshCloudPlayer(drone, player, tile, placeholder),
+      10_000,
+    );
+  } finally {
+    player.refreshing = false;
+  }
+}
+
 function startDroneVideo(drone) {
   const tile = [...document.querySelectorAll('.drone-tile')]
     .find((item) => item.dataset.dronePath === drone.path);
   const video = tile?.querySelector('video');
   const placeholder = tile?.querySelector('.video-placeholder');
-  if (!tile || !video || !placeholder || supabaseEnabled) return;
+  if (!tile || !video || !placeholder) return;
   const streamUrl = `/live/${encodeURIComponent(drone.path)}/index.m3u8`;
+  const player = { hls: null, video, retryTimer: null, ticketTimer: null, refreshing: false };
+  hlsPlayers.set(drone.path, player);
   if (Hls.isSupported()) {
     const hls = new Hls({ lowLatencyMode: true });
-    const player = { hls, video, retryTimer: null };
-    hlsPlayers.set(drone.path, player);
-    hls.loadSource(streamUrl);
+    player.hls = hls;
     hls.attachMedia(video);
+    if (supabaseEnabled) refreshCloudPlayer(drone, player, tile, placeholder);
+    else hls.loadSource(streamUrl);
     hls.on(Hls.Events.MANIFEST_PARSED, () => {
       placeholder.classList.add('hidden');
       tile.querySelector('.video-live-tag').classList.add('visible');
@@ -385,11 +457,15 @@ function startDroneVideo(drone) {
         updateLiveSummary();
         hls.stopLoad();
         clearTimeout(player.retryTimer);
-        player.retryTimer = setTimeout(() => hls.startLoad(), 5000);
+        player.retryTimer = setTimeout(() => {
+          if (supabaseEnabled) refreshCloudPlayer(drone, player, tile, placeholder);
+          else hls.startLoad();
+        }, 5000);
       }
     });
   } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
-    video.src = streamUrl;
+    if (supabaseEnabled) refreshCloudPlayer(drone, player, tile, placeholder);
+    else video.src = streamUrl;
     video.addEventListener('loadedmetadata', () => {
       placeholder.classList.add('hidden');
       tile.querySelector('.video-live-tag').classList.add('visible');
@@ -460,7 +536,7 @@ async function loadRecordings() {
 async function loadAccessLink() {
   try {
     const drone = currentShareDrone();
-    const path = supabaseEnabled ? '' : `?dronePath=${encodeURIComponent(drone.path)}`;
+    const path = `?dronePath=${encodeURIComponent(drone.path)}`;
     const share = await request(`/api/access-link${path}`);
     await displayAccessLink(share);
   } catch (error) {
@@ -544,7 +620,7 @@ document.querySelector('#generate-link-button').addEventListener('click', async 
   feedback.textContent = '';
   const drone = currentShareDrone();
   try {
-    const path = supabaseEnabled ? '/api/access-link' : `/api/access-link?dronePath=${encodeURIComponent(drone.path)}`;
+    const path = `/api/access-link?dronePath=${encodeURIComponent(drone.path)}`;
     const share = await request(path, {
       method: 'POST',
       body: JSON.stringify({ dronePath: drone.path, droneName: drone.name }),
@@ -565,7 +641,7 @@ document.querySelector('#revoke-link-button').addEventListener('click', async ()
   feedback.textContent = '';
   const drone = currentShareDrone();
   try {
-    const path = supabaseEnabled ? '/api/access-link' : `/api/access-link?dronePath=${encodeURIComponent(drone.path)}`;
+    const path = `/api/access-link?dronePath=${encodeURIComponent(drone.path)}`;
     await request(path, { method: 'DELETE' });
     await displayAccessLink({ token: null });
     feedback.textContent = `Link de ${drone.name} revogado.`;
@@ -618,7 +694,7 @@ document.querySelector('#whatsapp-link-button').addEventListener('click', async 
   document.querySelector('#share-feedback').textContent = 'Conversa aberta; confirme o envio no WhatsApp.';
 });
 
-document.querySelector('#add-drone-button').addEventListener('click', () => {
+document.querySelector('#add-drone-button').addEventListener('click', async () => {
   const nextNumber = droneList.length + 1;
   let path = `drone-${nextNumber}`;
   let suffix = nextNumber;
@@ -626,14 +702,21 @@ document.querySelector('#add-drone-button').addEventListener('click', () => {
     suffix += 1;
     path = `drone-${suffix}`;
   }
-  droneList.push({ path, name: `Drone ${suffix}` });
-  saveDrones();
+  const drone = { path, name: `Drone ${suffix}` };
+  droneList.push(drone);
+  try {
+    await saveDrone(drone);
+  } catch (error) {
+    droneList.pop();
+    document.querySelector('#share-feedback').textContent = error.message;
+    return;
+  }
   renderDroneTiles('admin');
   document.querySelector('#share-drone-select').value = path;
   loadAccessLink();
 });
 
-document.querySelector('#drone-grid').addEventListener('change', (event) => {
+document.querySelector('#drone-grid').addEventListener('change', async (event) => {
   const input = event.target.closest('[data-drone-name]');
   if (!input) return;
   const drone = droneList.find((item) => item.path === input.dataset.droneName);
@@ -642,8 +725,16 @@ document.querySelector('#drone-grid').addEventListener('change', (event) => {
     input.value = drone?.name || '';
     return;
   }
+  const previousName = drone.name;
   drone.name = name;
-  saveDrones();
+  try {
+    await saveDrone(drone);
+  } catch (error) {
+    drone.name = previousName;
+    input.value = previousName;
+    document.querySelector('#share-feedback').textContent = error.message;
+    return;
+  }
   const option = [...document.querySelector('#share-drone-select').options].find((item) => item.value === drone.path);
   if (option) option.textContent = name;
 });
@@ -657,14 +748,19 @@ document.querySelector('#drone-grid').addEventListener('click', async (event) =>
     }
     const removedPath = removeButton.dataset.removeDrone;
     const removed = droneList.find((drone) => drone.path === removedPath);
-    droneList = droneList.filter((drone) => drone.path !== removedPath);
-    saveDrones();
-    renderDroneTiles('admin');
     try {
-      await request(`/api/access-link?dronePath=${encodeURIComponent(removedPath)}`, { method: 'DELETE' });
+      if (supabaseEnabled) {
+        await request(`/api/streams?dronePath=${encodeURIComponent(removedPath)}`, { method: 'DELETE' });
+      } else {
+        await request(`/api/access-link?dronePath=${encodeURIComponent(removedPath)}`, { method: 'DELETE' });
+      }
     } catch (error) {
       document.querySelector('#share-feedback').textContent = error.message;
+      return;
     }
+    droneList = droneList.filter((drone) => drone.path !== removedPath);
+    if (!supabaseEnabled) saveDrones();
+    renderDroneTiles('admin');
     if (removed) document.querySelector('#share-feedback').textContent = `Drone ${removed.name} removido da multitela.`;
     loadAccessLink();
     return;
@@ -676,9 +772,10 @@ document.querySelector('#drone-grid').addEventListener('click', async (event) =>
     const config = await request('/api/stream-config');
     const url = `rtmp://${config.rtmpHost}:${config.rtmpPort}/${copyButton.dataset.copyRtmp}?token=${config.rtmpToken}`;
     await navigator.clipboard.writeText(url);
-    document.querySelector('#media-feedback').textContent = `Destino RTMP copiado para ${copyButton.dataset.copyRtmp}.`;
+    const feedback = document.querySelector(localPanel ? '#media-feedback' : '#share-feedback');
+    feedback.textContent = `Destino RTMP copiado para ${copyButton.dataset.copyRtmp}.`;
   } catch (error) {
-    document.querySelector('#media-feedback').textContent = error.message;
+    document.querySelector(localPanel ? '#media-feedback' : '#share-feedback').textContent = error.message;
   }
 });
 

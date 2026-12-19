@@ -5,7 +5,7 @@ Painel para acompanhar múltiplos fluxos RTMP de drones via HLS, com multitela e
 ## O que já está incluído
 
 - Acesso administrativo local por usuário/senha, com sessão protegida por cookie `HttpOnly` e limite de tentativas; o site hospedado usa Supabase Auth.
-- Multitela com caminhos RTMP independentes e uma sessão/QR por drone no painel local.
+- Multitela com caminhos RTMP independentes e sessão/QR por drone, armazenados no Supabase no painel hospedado.
 - Compartilhamento do link pelo WhatsApp com mensagem preenchida; o operador confirma o envio.
 - O administrador pode substituir ou revogar o link; isso invalida links anteriores e encerra sessões de convidados.
 - Ingestão RTMP e reprodução web via HLS, com autenticação do publisher e do leitor.
@@ -19,12 +19,13 @@ No painel local, o administrador entra com `DASHBOARD_USER` e `DASHBOARD_PASSWOR
 
 No modo local, links e sessões ficam em memória e são invalidados ao reiniciar o painel. O token do QR fica no fragmento da URL. Para convidados externos, `PUBLIC_BASE_URL` precisa apontar para um endereço HTTPS público que encaminhe com segurança ao painel local; sem isso o QR usa `localhost` e só funciona no próprio computador.
 
-## Supabase e Cloudflare Pages
+## Supabase e Cloudflare Workers
 
-O frontend hospedado usa Supabase Auth e a Edge Function `vigia-api` para login administrativo e links QR. O Pages e as Edge Functions não iniciam processos no notebook nem substituem um servidor de mídia. O controle MediaMTX e a multitela operacional estão disponíveis no painel local.
+O frontend hospedado usa Supabase Auth e a Edge Function `vigia-api` para login, cadastro de drones, QR e emissão de tickets temporários de vídeo. O MediaMTX continua no notebook; o Worker não inicia processos locais. O gateway HTTPS do notebook expõe somente `/live/*`, sem publicar o painel administrativo ou a API de controle.
 
-1. Configure `VITE_SUPABASE_URL` e `VITE_SUPABASE_PUBLISHABLE_KEY` nas variáveis de build do Cloudflare Pages. São valores públicos; nunca coloque a chave `service_role` ou uma secret key em variáveis `VITE_*`.
-2. No terminal do projeto, vincule o CLI ao projeto criado e aplique a migração:
+1. Configure `VITE_SUPABASE_URL`, `VITE_SUPABASE_PUBLISHABLE_KEY` e `VITE_MEDIA_GATEWAY_URL=https://dronecoppm.servecounterstrike.com` no `.env` antes de compilar. Essas variáveis `VITE_*` são públicas; nunca coloque segredos nelas.
+2. No Supabase, configure os secrets `STREAM_TICKET_SECRET`, `MEDIA_GATEWAY_URL`, `RTMP_PUBLIC_HOST` e `DJI_RTMP_TOKEN`. `STREAM_TICKET_SECRET` deve ter pelo menos 32 caracteres e ser exatamente igual no Supabase e no `.env` do notebook. `MEDIA_GATEWAY_URL` deve ser `https://dronecoppm.servecounterstrike.com`; `RTMP_PUBLIC_HOST` é o hostname No-IP.
+3. No terminal do projeto, vincule o CLI ao projeto criado e aplique as migrações:
 
    ```powershell
    npx supabase link --project-ref <project-ref>
@@ -32,7 +33,7 @@ O frontend hospedado usa Supabase Auth e a Edge Function `vigia-api` para login 
    npx supabase functions deploy vigia-api --no-verify-jwt
    ```
 
-3. Crie o usuário administrador em Supabase Auth e desative novos cadastros públicos. No SQL Editor, autorize esse usuário na lista administrativa:
+4. Crie o usuário administrador em Supabase Auth e desative novos cadastros públicos. No SQL Editor, autorize esse usuário na lista administrativa:
 
    ```sql
    insert into public.vigia_admins (user_id)
@@ -40,15 +41,15 @@ O frontend hospedado usa Supabase Auth e a Edge Function `vigia-api` para login 
    on conflict (user_id) do nothing;
    ```
 
-4. Publique novamente o frontend no Pages. O login hospedado usa e-mail e senha do Supabase Auth.
+5. Publique o diretório `dist` no Worker `transmissao-drone` com `npx wrangler deploy --keep-vars`. O login hospedado usa e-mail e senha do Supabase Auth.
 
-O histórico já gravado na tabela `vigia_telemetry` é preservado, mas o aplicativo deixa de coletar/exibir telemetria. O vídeo no site Pages ainda exige um gateway MediaMTX/HLS público e autenticado; abrir a porta RTMP não conecta automaticamente esse gateway ao Pages.
+O histórico já gravado na tabela `vigia_telemetry` é preservado, mas o aplicativo deixa de coletar/exibir telemetria. O Pages obtém tickets de curta duração do Supabase; o gateway local valida a assinatura antes de servir cada playlist e segmento HLS.
 
 ## Iniciar no Windows sem Docker
 
 Requisitos: Node.js 22+ e PowerShell. Na primeira execução, o inicializador baixa o MediaMTX standalone do release oficial, verifica o SHA-256, compila o painel em modo local, inicia o painel local e abre o navegador. O modo local também é aplicado a convidados que entrem por um domínio configurado como `PUBLIC_BASE_URL`. O MediaMTX inicia pelo botão do painel depois de verificar as portas locais 1935, 8888 e 9997.
 
-1. Copie `.env.example` para `.env` e troque todos os valores `troque-...` por credenciais novas. A senha do painel precisa ter pelo menos 12 caracteres. Configure `RTMP_PUBLIC_HOST` com o nome No-IP para copiar destinos RTMP; configure `VITE_WHATSAPP_PHONE` com o número internacional, só dígitos, se quiser abrir uma conversa predeterminada.
+1. Copie `.env.example` para `.env` e troque todos os valores `troque-...` por credenciais novas. Use o mesmo valor forte de `STREAM_TICKET_SECRET` que configurou no Supabase. A senha do painel precisa ter pelo menos 12 caracteres. `RTMP_PUBLIC_HOST` já está preenchido com o No-IP; configure `VITE_WHATSAPP_PHONE` com o número internacional, só dígitos, se quiser abrir uma conversa predeterminada.
 2. No PowerShell, na pasta do projeto, execute:
 
    ```powershell
@@ -59,7 +60,7 @@ Requisitos: Node.js 22+ e PowerShell. Na primeira execução, o inicializador ba
 
 3. Use **Testar portas e iniciar** no painel. O teste verifica somente portas locais; não confirma encaminhamento do roteador, CGNAT nem acesso externo. Pressione `Ctrl+C` no PowerShell para encerrar o painel e o MediaMTX.
 
-O painel local fica vinculado a `127.0.0.1:3000`; HLS e API do MediaMTX ficam em loopback. A entrada RTMP escuta em TCP 1935. Para publicar de fora da rede, o computador ainda precisa de IP público alcançável e encaminhamento TCP 1935 no roteador. No modo Docker, o MediaMTX continua sendo gerenciado pelo Compose, não pelo botão local.
+O painel local fica vinculado a `127.0.0.1:3000`; HLS e API do MediaMTX ficam em loopback. A entrada RTMP escuta em TCP 1935. Mantenha o atualizador No-IP funcionando e encaminhe TCP 1935 ao notebook. Para assistir pela página Pages, instale Caddy no notebook, mantenha-o em execução com `caddy run --config .\Caddyfile` e encaminhe TCP 80 e 443 ao notebook. A configuração serve publicamente apenas `/live/*`; o restante responde 404. Libere essas portas no Firewall do Windows. No modo Docker, o MediaMTX continua sendo gerenciado pelo Compose, não pelo botão local.
 
 ## Iniciar com Docker
 

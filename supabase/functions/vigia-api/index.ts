@@ -3,7 +3,12 @@ import { createClient } from 'npm:@supabase/supabase-js@2';
 const supabaseUrl = Deno.env.get('SUPABASE_URL');
 const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY');
 const publicBaseUrl = Deno.env.get('PUBLIC_BASE_URL') ?? '';
+const streamTicketSecret = Deno.env.get('STREAM_TICKET_SECRET') ?? '';
+const mediaGatewayUrl = Deno.env.get('MEDIA_GATEWAY_URL') ?? '';
+const rtmpPublicHost = Deno.env.get('RTMP_PUBLIC_HOST') ?? '';
+const rtmpToken = Deno.env.get('DJI_RTMP_TOKEN') ?? '';
 const sessionLifetimeMs = 8 * 60 * 60 * 1000;
+const streamTicketLifetimeMs = 30 * 60 * 1000;
 
 if (!supabaseUrl || !serviceRoleKey) {
   throw new Error('Supabase service environment is not configured.');
@@ -92,6 +97,37 @@ function randomToken(): string {
   return encodeBase64Url(crypto.getRandomValues(new Uint8Array(32)));
 }
 
+function validDronePath(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-z0-9][a-z0-9_-]{0,31}$/.test(value);
+}
+
+async function signStreamTicket(dronePath: string, subject: string, role: 'admin' | 'viewer'): Promise<string> {
+  if (!streamTicketSecret || streamTicketSecret.length < 32) {
+    throw new Error('STREAM_TICKET_SECRET is not configured.');
+  }
+  const now = Math.floor(Date.now() / 1000);
+  const header = encodeBase64Url(new TextEncoder().encode(JSON.stringify({ alg: 'HS256', typ: 'JWT' })));
+  const payload = encodeBase64Url(new TextEncoder().encode(JSON.stringify({
+    iss: 'vigia-api',
+    aud: 'vigia-media',
+    sub: subject,
+    role,
+    dronePath,
+    iat: now,
+    exp: now + streamTicketLifetimeMs / 1000,
+  })));
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(streamTicketSecret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const signingInput = `${header}.${payload}`;
+  const signature = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(signingInput));
+  return `${signingInput}.${encodeBase64Url(new Uint8Array(signature))}`;
+}
+
 async function adminFromRequest(request: Request) {
   const bearer = request.headers.get('authorization')?.match(/^Bearer (.+)$/i)?.[1];
   if (!bearer) return null;
@@ -118,12 +154,17 @@ async function viewerSessionFromRequest(request: Request) {
   if (!session || Date.parse(session.expires_at) <= Date.now()) return null;
   const { data: link, error: linkError } = await supabase
     .from('vigia_viewer_links')
-    .select('id')
+    .select('id, drone_path, drone_name')
     .eq('id', session.link_id)
     .is('revoked_at', null)
     .maybeSingle();
   if (linkError) throw linkError;
-  return link ? { tokenHash: session.token_hash, linkId: session.link_id } : null;
+  return link ? {
+    tokenHash: session.token_hash,
+    linkId: session.link_id,
+    dronePath: link.drone_path,
+    droneName: link.drone_name,
+  } : null;
 }
 
 function routePath(request: Request): string {
@@ -147,7 +188,7 @@ async function handle(request: Request): Promise<Response> {
     if (!linkId) return respond(401, { error: 'Link inválido, revogado ou transmissão sem acesso liberado.' });
     const { data: link, error } = await supabase
       .from('vigia_viewer_links')
-      .select('id')
+      .select('id, drone_path, drone_name')
       .eq('id', linkId)
       .is('revoked_at', null)
       .maybeSingle();
@@ -161,7 +202,13 @@ async function handle(request: Request): Promise<Response> {
       expires_at: new Date(Date.now() + sessionLifetimeMs).toISOString(),
     });
     if (insertError) throw insertError;
-    return respond(200, { authenticated: true, role: 'viewer', viewerSession });
+    return respond(200, {
+      authenticated: true,
+      role: 'viewer',
+      viewerSession,
+      dronePath: link.drone_path,
+      droneName: link.drone_name,
+    });
   }
 
   if (path === '/api/session' && request.method === 'GET') {
@@ -169,7 +216,12 @@ async function handle(request: Request): Promise<Response> {
     if (admin) return respond(200, { authenticated: true, role: 'admin' });
     const viewer = await viewerSessionFromRequest(request);
     return viewer
-      ? respond(200, { authenticated: true, role: 'viewer' })
+      ? respond(200, {
+        authenticated: true,
+        role: 'viewer',
+        dronePath: viewer.dronePath,
+        droneName: viewer.droneName,
+      })
       : respond(401, { error: 'Sessão encerrada.' });
   }
 
@@ -183,24 +235,162 @@ async function handle(request: Request): Promise<Response> {
     return respond(204);
   }
 
+  if (path === '/api/streams') {
+    const admin = await adminFromRequest(request);
+    if (!admin) return respond(401, { error: 'Apenas o administrador pode gerenciar os drones.' });
+    if (request.method === 'GET') {
+      const { data: streams, error } = await supabase
+        .from('vigia_streams')
+        .select('path, name')
+        .order('created_at', { ascending: true });
+      if (error) throw error;
+      return respond(200, { streams });
+    }
+    if (request.method === 'POST') {
+      let payload: { path?: unknown; name?: unknown };
+      try {
+        payload = await request.json();
+      } catch {
+        return respond(400, { error: 'Identificação do drone inválida.' });
+      }
+      if (!validDronePath(payload?.path) || typeof payload.name !== 'string'
+        || !payload.name.trim() || payload.name.trim().length > 60) {
+        return respond(400, { error: 'Identificação do drone inválida.' });
+      }
+      const { data: stream, error } = await supabase
+        .from('vigia_streams')
+        .upsert({ path: payload.path, name: payload.name.trim() })
+        .select('path, name')
+        .single();
+      if (error) throw error;
+      return respond(200, { stream });
+    }
+    if (request.method === 'DELETE') {
+      const dronePath = new URL(request.url).searchParams.get('dronePath');
+      if (!validDronePath(dronePath)) return respond(400, { error: 'Identificador de drone inválido.' });
+      const { error: revokeError } = await supabase.rpc('vigia_revoke_viewer_link_for_drone', {
+        p_drone_path: dronePath,
+      });
+      if (revokeError) throw revokeError;
+      const { error } = await supabase.from('vigia_streams').delete().eq('path', dronePath);
+      if (error) throw error;
+      return respond(204);
+    }
+    return respond(405, { error: 'Método não permitido.' });
+  }
+
+  if (path === '/api/stream-config' && request.method === 'GET') {
+    if (!await adminFromRequest(request)) return respond(401, { error: 'Acesso restrito ao administrador.' });
+    if (!/^[a-z0-9.-]+$/i.test(rtmpPublicHost) || !rtmpToken) {
+      return respond(503, { error: 'RTMP_PUBLIC_HOST e DJI_RTMP_TOKEN precisam ser configurados no Supabase.' });
+    }
+    return respond(200, { rtmpHost: rtmpPublicHost, rtmpPort: 1935, rtmpToken });
+  }
+
+  if (path === '/api/stream-ticket' && request.method === 'POST') {
+    let payload: { dronePath?: unknown };
+    try {
+      payload = await request.json();
+    } catch {
+      return respond(400, { error: 'Transmissão inválida.' });
+    }
+    if (!validDronePath(payload?.dronePath)) return respond(400, { error: 'Identificador de drone inválido.' });
+    const { data: stream, error: streamError } = await supabase
+      .from('vigia_streams')
+      .select('path')
+      .eq('path', payload.dronePath)
+      .maybeSingle();
+    if (streamError) throw streamError;
+    if (!stream) return respond(404, { error: 'Transmissão não encontrada.' });
+
+    const admin = await adminFromRequest(request);
+    const viewer = admin ? null : await viewerSessionFromRequest(request);
+    if (!admin && (!viewer || viewer.dronePath !== payload.dronePath)) {
+      return respond(403, { error: 'Esta sessão não tem acesso a essa transmissão.' });
+    }
+    let gatewayUrl: string;
+    try {
+      const parsedGatewayUrl = new URL(mediaGatewayUrl);
+      if (parsedGatewayUrl.protocol !== 'https:' || parsedGatewayUrl.username || parsedGatewayUrl.password
+        || parsedGatewayUrl.pathname !== '/' || parsedGatewayUrl.search || parsedGatewayUrl.hash) {
+        return respond(503, { error: 'MEDIA_GATEWAY_URL deve ser uma origem HTTPS válida.' });
+      }
+      gatewayUrl = parsedGatewayUrl.origin;
+    } catch {
+      return respond(503, { error: 'MEDIA_GATEWAY_URL deve ser uma origem HTTPS válida.' });
+    }
+    const ticket = await signStreamTicket(
+      payload.dronePath,
+      admin?.id || viewer!.linkId,
+      admin ? 'admin' : 'viewer',
+    );
+    return respond(200, {
+      ticket,
+      expiresAt: new Date(Date.now() + streamTicketLifetimeMs).toISOString(),
+      gatewayUrl,
+    });
+  }
+
   if (path === '/api/access-link') {
     const admin = await adminFromRequest(request);
     if (!admin) return respond(401, { error: 'Apenas o administrador pode gerenciar o link.' });
+    const url = new URL(request.url);
+    const dronePath = url.searchParams.get('dronePath') || 'mavic3t';
+    if (!validDronePath(dronePath)) return respond(400, { error: 'Identificador de drone inválido.' });
     if (request.method === 'GET') {
       const { data: link, error } = await supabase.from('vigia_viewer_links')
-        .select('id').is('revoked_at', null).maybeSingle();
+        .select('id, drone_path, drone_name')
+        .eq('drone_path', dronePath)
+        .is('revoked_at', null)
+        .maybeSingle();
       if (error) throw error;
-      return respond(200, { token: link ? await signLinkId(link.id) : null, baseUrl: baseUrl() });
+      return respond(200, {
+        token: link ? await signLinkId(link.id) : null,
+        baseUrl: baseUrl(),
+        dronePath,
+        droneName: link?.drone_name || dronePath,
+      });
     }
     if (request.method === 'POST') {
-      const { data: linkId, error } = await supabase.rpc('vigia_replace_viewer_link', {
+      let payload: { dronePath?: unknown; droneName?: unknown };
+      try {
+        payload = await request.json();
+      } catch {
+        return respond(400, { error: 'Identificação do drone inválida.' });
+      }
+      const requestedPath = payload?.dronePath || dronePath;
+      const requestedName = typeof payload?.droneName === 'string' ? payload.droneName.trim() : requestedPath;
+      if (!validDronePath(requestedPath) || typeof requestedName !== 'string'
+        || !requestedName || requestedName.length > 60) {
+        return respond(400, { error: 'Identificação do drone inválida.' });
+      }
+      const { data: stream, error: streamError } = await supabase
+        .from('vigia_streams')
+        .select('path')
+        .eq('path', requestedPath)
+        .maybeSingle();
+      if (streamError) throw streamError;
+      if (!stream) return respond(404, { error: 'Drone não cadastrado.' });
+      const { data: linkId, error } = await supabase.rpc('vigia_replace_viewer_link_for_drone', {
         p_admin_user_id: admin.id,
+        p_drone_path: requestedPath,
+        p_drone_name: requestedName,
       });
       if (error) throw error;
-      return respond(200, { token: await signLinkId(linkId), baseUrl: baseUrl() });
+      return respond(200, {
+        token: await signLinkId(linkId),
+        baseUrl: baseUrl(),
+        dronePath: requestedPath,
+        droneName: requestedName,
+      });
     }
     if (request.method === 'DELETE') {
-      const { error } = await supabase.rpc('vigia_revoke_viewer_links');
+      const { error } = await supabase.rpc(
+        url.searchParams.has('dronePath')
+          ? 'vigia_revoke_viewer_link_for_drone'
+          : 'vigia_revoke_viewer_links',
+        url.searchParams.has('dronePath') ? { p_drone_path: dronePath } : {},
+      );
       if (error) throw error;
       return respond(204);
     }

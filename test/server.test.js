@@ -1,12 +1,17 @@
 import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
 import { once } from 'node:events';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:net';
+import { createServer as createHttpServer } from 'node:http';
 import { after, before, test } from 'node:test';
 
 let serverProcess;
 let origin;
 let cookie;
+let hlsServer;
+let hlsOrigin;
+const streamTicketSecret = 'test-stream-ticket-secret-with-at-least-32-characters';
 
 async function getFreePort() {
   const probe = createServer();
@@ -38,7 +43,41 @@ async function signIn() {
   cookie = response.headers.get('set-cookie').split(';')[0];
 }
 
+function makeStreamTicket(dronePath, lifetimeSeconds = 600) {
+  const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+  const now = Math.floor(Date.now() / 1000);
+  const payload = Buffer.from(JSON.stringify({
+    iss: 'vigia-api',
+    aud: 'vigia-media',
+    sub: 'test-user',
+    role: 'viewer',
+    dronePath,
+    iat: now,
+    exp: now + lifetimeSeconds,
+  })).toString('base64url');
+  const signingInput = `${header}.${payload}`;
+  const signature = createHmac('sha256', streamTicketSecret).update(signingInput).digest('base64url');
+  return `${signingInput}.${signature}`;
+}
+
 before(async () => {
+  hlsServer = createHttpServer((request, response) => {
+    if (request.url === '/drone-2/index.m3u8') {
+      response.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' });
+      response.end('#EXTM3U\n#EXTINF:4,\nchunk-1.m4s\n');
+      return;
+    }
+    if (request.url === '/drone-2/chunk-1.m4s') {
+      response.writeHead(200, { 'Content-Type': 'video/mp4' });
+      response.end('segment');
+      return;
+    }
+    response.writeHead(404).end();
+  });
+  hlsServer.listen(0, '127.0.0.1');
+  await once(hlsServer, 'listening');
+  hlsOrigin = `http://127.0.0.1:${hlsServer.address().port}`;
+
   const port = await getFreePort();
   origin = `http://127.0.0.1:${port}`;
   serverProcess = spawn(process.execPath, ['server.js'], {
@@ -51,7 +90,8 @@ before(async () => {
       DJI_RTMP_TOKEN: 'test-rtmp-token',
       MTX_VIEWER_USER: 'test-viewer',
       MTX_VIEWER_PASSWORD: 'test-viewer-password',
-      MTX_HLS_ORIGIN: 'http://127.0.0.1:1',
+      MTX_HLS_ORIGIN: hlsOrigin,
+      STREAM_TICKET_SECRET: streamTicketSecret,
       MEDIA_CONTROL_ENABLED: 'true',
       MEDIAMTX_EXECUTABLE: `${process.cwd()}\\missing-mediamtx.exe`,
       PUBLIC_BASE_URL: '',
@@ -72,10 +112,16 @@ before(async () => {
 });
 
 after(async () => {
-  if (!serverProcess || serverProcess.exitCode !== null) return;
-  const exited = once(serverProcess, 'exit');
-  serverProcess.kill('SIGTERM');
-  await exited;
+  if (serverProcess && serverProcess.exitCode === null) {
+    const exited = once(serverProcess, 'exit');
+    serverProcess.kill('SIGTERM');
+    await exited;
+  }
+  if (hlsServer) {
+    const closed = once(hlsServer, 'close');
+    hlsServer.close();
+    await closed;
+  }
 });
 
 test('protege o painel, autentica e encerra a sessão', async () => {
@@ -169,6 +215,30 @@ test('não permite acessar vídeo sem sessão', async () => {
   assert.equal(response.status, 401);
 });
 
+test('valida ticket de vídeo, limita caminho e propaga o ticket aos segmentos HLS', async () => {
+  const expiredTicket = makeStreamTicket('drone-2', -1);
+  assert.equal((await api(`/live/drone-2/index.m3u8?ticket=${expiredTicket}`)).status, 401);
+
+  const ticket = makeStreamTicket('drone-2');
+  const wrongPath = await api(`/live/mavic3t/index.m3u8?ticket=${encodeURIComponent(ticket)}`);
+  assert.equal(wrongPath.status, 401);
+
+  const manifest = await api(`/live/drone-2/index.m3u8?ticket=${encodeURIComponent(ticket)}`);
+  assert.equal(manifest.status, 200);
+  assert.match(await manifest.text(), new RegExp(`chunk-1\\.m4s\\?ticket=${ticket.replaceAll('.', '\\.')}`));
+
+  const segment = await api(`/live/drone-2/chunk-1.m4s?ticket=${encodeURIComponent(ticket)}`);
+  assert.equal(segment.status, 200);
+  assert.equal(await segment.text(), 'segment');
+
+  const preflight = await api('/live/drone-2/index.m3u8', {
+    method: 'OPTIONS',
+    headers: { Origin: 'https://transmissao.pages.dev', 'Access-Control-Request-Method': 'GET' },
+  });
+  assert.equal(preflight.status, 204);
+  assert.equal(preflight.headers.get('access-control-allow-origin'), '*');
+});
+
 test('QR link libera somente o vídeo e pode ser revogado', async () => {
   await signIn();
   const generated = await api('/api/access-link', {
@@ -189,7 +259,7 @@ test('QR link libera somente o vídeo e pode ser revogado', async () => {
   const viewerCookie = viewerLogin.headers.get('set-cookie').split(';')[0];
   assert.equal((await api('/api/media/status', { cookie: viewerCookie })).status, 403);
   assert.equal((await api('/api/recordings', { cookie: viewerCookie })).status, 403);
-  assert.equal((await api('/live/mavic3t/index.m3u8', { cookie: viewerCookie })).status, 502);
+  assert.equal((await api('/live/mavic3t/index.m3u8', { cookie: viewerCookie })).status, 404);
   assert.equal((await api('/api/access-link', { cookie: viewerCookie })).status, 403);
 
   const replaced = await api('/api/access-link', {
@@ -233,5 +303,5 @@ test('QR por drone restringe o convidado à transmissão selecionada', async () 
   const session = await api('/api/session', { cookie: viewerCookie });
   assert.equal((await session.json()).dronePath, 'drone-2');
   assert.equal((await api('/live/mavic3t/index.m3u8', { cookie: viewerCookie })).status, 403);
-  assert.equal((await api('/live/drone-2/index.m3u8', { cookie: viewerCookie })).status, 502);
+  assert.equal((await api('/live/drone-2/index.m3u8', { cookie: viewerCookie })).status, 200);
 });

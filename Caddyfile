@@ -1,0 +1,10 @@
+dronecoppm.servecounterstrike.com {
+  @media path /live/*
+  handle @media {
+    reverse_proxy 127.0.0.1:3000
+  }
+
+  handle {
+    respond "Not Found" 404
+  }
+}

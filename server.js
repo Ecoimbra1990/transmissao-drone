@@ -3,7 +3,7 @@ import { createServer } from 'node:http';
 import { createReadStream } from 'node:fs';
 import { readdir, stat, access } from 'node:fs/promises';
 import { createServer as createTcpServer, createConnection } from 'node:net';
-import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { extname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { pipeline } from 'node:stream/promises';
@@ -29,6 +29,7 @@ const viewerPassword = process.env.MTX_VIEWER_PASSWORD || '';
 const dashboardUser = process.env.DASHBOARD_USER || '';
 const dashboardPassword = process.env.DASHBOARD_PASSWORD || '';
 const rtmpToken = process.env.DJI_RTMP_TOKEN || '';
+const streamTicketSecret = process.env.STREAM_TICKET_SECRET || '';
 const hlsOrigin = process.env.MTX_HLS_ORIGIN || 'http://127.0.0.1:8888';
 
 if (!dashboardUser || dashboardPassword.length < 12) {
@@ -138,6 +139,67 @@ function compareSecret(candidate, expected) {
 
 function validDronePath(value) {
   return typeof value === 'string' && /^[a-z0-9][a-z0-9_-]{0,31}$/.test(value);
+}
+
+function validStreamTicket(token, dronePath) {
+  if (!streamTicketSecret || typeof token !== 'string' || token.length > 2048) return false;
+  const [headerPart, payloadPart, signature, extra] = token.split('.');
+  if (!headerPart || !payloadPart || !signature || extra !== undefined) return false;
+  const expected = createHmac('sha256', streamTicketSecret)
+    .update(`${headerPart}.${payloadPart}`)
+    .digest('base64url');
+  if (!safeEqual(signature, expected)) return false;
+  try {
+    const header = JSON.parse(Buffer.from(headerPart, 'base64url').toString('utf8'));
+    const claims = JSON.parse(Buffer.from(payloadPart, 'base64url').toString('utf8'));
+    const now = Math.floor(Date.now() / 1000);
+    return header.alg === 'HS256'
+      && header.typ === 'JWT'
+      && claims.iss === 'vigia-api'
+      && claims.aud === 'vigia-media'
+      && claims.dronePath === dronePath
+      && ['admin', 'viewer'].includes(claims.role)
+      && Number.isInteger(claims.iat)
+      && Number.isInteger(claims.exp)
+      && claims.iat <= now + 30
+      && claims.exp > now
+      && claims.exp - claims.iat <= 30 * 60;
+  } catch {
+    return false;
+  }
+}
+
+function appendStreamTicket(uri, ticket) {
+  const hashIndex = uri.indexOf('#');
+  const resource = hashIndex >= 0 ? uri.slice(0, hashIndex) : uri;
+  const fragment = hashIndex >= 0 ? uri.slice(hashIndex) : '';
+  const queryIndex = resource.indexOf('?');
+  const pathname = queryIndex >= 0 ? resource.slice(0, queryIndex) : resource;
+  const query = new URLSearchParams(queryIndex >= 0 ? resource.slice(queryIndex + 1) : '');
+  query.set('ticket', ticket);
+  return `${pathname}?${query}${fragment}`;
+}
+
+function rewriteHlsPlaylist(playlist, ticket) {
+  return playlist.split(/\r?\n/).map((line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return line;
+    if (trimmed.startsWith('#')) {
+      return line.replace(/URI="([^"]+)"/g, (_match, uri) => `URI="${appendStreamTicket(uri, ticket)}"`);
+    }
+    return appendStreamTicket(trimmed, ticket);
+  }).join('\n');
+}
+
+function streamCorsHeaders() {
+  return {
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Range',
+    'Access-Control-Max-Age': '600',
+    'Cache-Control': 'no-store',
+    'Vary': 'Origin',
+  };
 }
 
 function isMediaRunning() {
@@ -294,6 +356,11 @@ async function handle(request, response) {
   const pathname = url.pathname;
   const sessionToken = sessionFrom(request);
   const currentSession = sessionToken ? sessions.get(sessionToken) : null;
+
+  if (pathname.startsWith('/live/') && request.method === 'OPTIONS') {
+    response.writeHead(204, streamCorsHeaders()).end();
+    return;
+  }
 
   if (pathname === '/api/login' && request.method === 'POST') {
     const ip = request.socket.remoteAddress || 'unknown';
@@ -476,7 +543,7 @@ async function handle(request, response) {
     return;
   }
 
-  if (pathname.startsWith('/api/') || pathname.startsWith('/live/') || pathname.startsWith('/recordings/')) {
+  if (pathname.startsWith('/api/') || pathname.startsWith('/recordings/')) {
     if (!sessionToken) return sendJson(response, 401, { error: 'Sessão encerrada.' });
   }
 
@@ -497,20 +564,38 @@ async function handle(request, response) {
       || streamPath.includes('..')) {
       return sendJson(response, 404, { error: 'Transmissão não encontrada.' });
     }
-    if (currentSession.role === 'viewer' && currentSession.dronePath !== dronePath) {
-      return sendJson(response, 403, { error: 'Esta sessão não tem acesso a essa transmissão.' });
+    const ticketValid = validStreamTicket(url.searchParams.get('ticket'), dronePath);
+    if (sessionToken && currentSession?.role === 'viewer' && currentSession.dronePath !== dronePath) {
+      return sendJson(response, 403, { error: 'Esta sessão não tem acesso a essa transmissão.' }, streamCorsHeaders());
+    }
+    const localSessionValid = Boolean(sessionToken && currentSession
+      && (currentSession.role === 'admin'
+        || (currentSession.role === 'viewer' && currentSession.dronePath === dronePath)));
+    if (!ticketValid && !localSessionValid) {
+      return sendJson(response, 401, { error: 'Ticket de transmissão inválido ou expirado.' }, streamCorsHeaders());
     }
     try {
-      const upstream = await fetch(`${hlsOrigin}/${streamPath}${url.search}`, {
+      const upstream = await fetch(`${hlsOrigin}/${streamPath}`, {
         headers: { Authorization: `Basic ${Buffer.from(`${viewerUser}:${viewerPassword}`).toString('base64')}` },
       });
-      response.writeHead(upstream.status, {
-        'Content-Type': upstream.headers.get('content-type') || 'application/octet-stream',
-        'Cache-Control': 'no-store',
-        'X-Content-Type-Options': 'nosniff',
-      });
-      if (upstream.body) await pipeline(upstream.body, response);
-      else response.end();
+      const contentType = upstream.headers.get('content-type') || 'application/octet-stream';
+      if (upstream.ok && contentType.includes('mpegurl')) {
+        const playlist = rewriteHlsPlaylist(await upstream.text(), url.searchParams.get('ticket') || '');
+        response.writeHead(upstream.status, {
+          ...streamCorsHeaders(),
+          'Content-Type': contentType,
+          'X-Content-Type-Options': 'nosniff',
+        });
+        response.end(playlist);
+      } else {
+        response.writeHead(upstream.status, {
+          ...streamCorsHeaders(),
+          'Content-Type': contentType,
+          'X-Content-Type-Options': 'nosniff',
+        });
+        if (upstream.body) await pipeline(upstream.body, response);
+        else response.end();
+      }
     } catch {
       if (!response.headersSent) sendJson(response, 502, { error: 'Servidor de vídeo indisponível.' });
       else response.destroy();
