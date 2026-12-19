@@ -1,0 +1,28 @@
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      PORT: 3000
+      MTX_HLS_ORIGIN: http://mediamtx:8888
+      RECORDINGS_DIR: /recordings
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./recordings:/recordings:ro
+    depends_on:
+      - mediamtx
+
+  mediamtx:
+    image: bluenviron/mediamtx:1.22.1
+    restart: unless-stopped
+    environment:
+      MTX_AUTHHTTPADDRESS: http://app:3000/api/media-auth
+    ports:
+      - "1935:1935"
+    volumes:
+      - ./mediamtx.yml:/mediamtx.yml:ro
+      - ./recordings:/recordings
+    command: ["/mediamtx", "/mediamtx.yml"]

@@ -1,0 +1,19 @@
+{
+  "name": "transmissao-drone",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vite build",
+    "test": "node --test",
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "hls.js": "^1.6.13",
+    "leaflet": "^1.9.4",
+    "qrcode": "^1.5.4"
+  },
+  "devDependencies": {
+    "vite": "^6.4.1"
+  }
+}

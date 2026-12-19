@@ -1,0 +1,24 @@
+logLevel: info
+
+rtmp: yes
+rtmpAddress: :1935
+
+hls: yes
+hlsAddress: :8888
+hlsVariant: lowLatency
+
+api: yes
+apiAddress: :9997
+
+authMethod: http
+authHTTPAddress: http://127.0.0.1:3000/api/media-auth
+authHTTPExclude: []
+
+record: yes
+recordPath: /recordings/%path/%Y-%m-%d_%H-%M-%S-%f
+recordFormat: fmp4
+recordSegmentDuration: 5m
+recordDeleteAfter: 168h
+
+paths:
+  all_others:
