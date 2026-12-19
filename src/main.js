@@ -438,7 +438,12 @@ function startDroneVideo(drone) {
   const player = { hls: null, video, retryTimer: null, ticketTimer: null, refreshing: false };
   hlsPlayers.set(drone.path, player);
   if (Hls.isSupported()) {
-    const hls = new Hls({ lowLatencyMode: true });
+    const hls = new Hls({
+      lowLatencyMode: true,
+      liveSyncDuration: 1,
+      liveMaxLatencyDuration: 5,
+      maxLiveSyncPlaybackRate: 1.2,
+    });
     player.hls = hls;
     hls.attachMedia(video);
     hls.on(Hls.Events.MANIFEST_PARSED, () => {
