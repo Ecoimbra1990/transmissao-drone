@@ -3,7 +3,7 @@ import { createHmac } from 'node:crypto';
 import { once } from 'node:events';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:net';
-import { createServer as createHttpServer } from 'node:http';
+import { createServer as createHttpServer, request as httpRequest } from 'node:http';
 import { after, before, test } from 'node:test';
 
 let serverProcess;
@@ -34,6 +34,19 @@ async function api(path, options = {}) {
       ...(cookie && options.authenticated ? { Cookie: cookie } : {}),
       ...options.headers,
     },
+  });
+}
+
+function apiWithForwardedHost(path, host, forwardedProto) {
+  return new Promise((resolve, reject) => {
+    const request = httpRequest(`${origin}${path}`, {
+      headers: { Host: host, 'X-Forwarded-Proto': forwardedProto },
+    }, (response) => {
+      response.resume();
+      response.once('end', () => resolve(response));
+    });
+    request.once('error', reject);
+    request.end();
   });
 }
 
@@ -146,7 +159,7 @@ before(async () => {
       STREAM_TICKET_SECRET: streamTicketSecret,
       MEDIA_CONTROL_ENABLED: 'true',
       MEDIAMTX_EXECUTABLE: `${process.cwd()}\\missing-mediamtx.exe`,
-      PUBLIC_BASE_URL: '',
+      PUBLIC_BASE_URL: 'https://public.example.test',
       RECORDINGS_DIR: `${process.cwd()}\\test-recordings`,
     },
     stdio: 'ignore',
@@ -215,6 +228,12 @@ test('protege o painel, autentica e encerra a sessão', async () => {
   assert.equal(logout.status, 204);
   cookie = '';
   assert.equal((await api('/api/media/status')).status, 401);
+});
+
+test('redireciona o domínio público HTTP para HTTPS preservando rota e query', async () => {
+  const response = await apiWithForwardedHost('/watch?origem=qr', 'public.example.test', 'http');
+  assert.equal(response.statusCode, 308);
+  assert.equal(response.headers.location, 'https://public.example.test/watch?origem=qr');
 });
 
 test('protege cookies HTTPS e limita tentativas por IP encaminhado pelo proxy', async () => {
@@ -397,7 +416,7 @@ test('QR link libera somente o vídeo e pode ser revogado', async () => {
   assert.equal(generated.status, 200);
   const firstLink = await generated.json();
   assert.match(firstLink.token, /^[A-Za-z0-9_-]{43}$/);
-  assert.equal(firstLink.baseUrl, null);
+  assert.equal(firstLink.baseUrl, 'https://public.example.test');
 
   const viewerLogin = await api('/api/viewer-link-login', {
     method: 'POST',

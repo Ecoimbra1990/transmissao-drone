@@ -70,6 +70,7 @@ if (process.env.PUBLIC_BASE_URL) {
   }
   shareBaseUrl = configuredBase.origin;
 }
+const publicBaseUrl = shareBaseUrl ? new URL(shareBaseUrl) : null;
 
 const dashboardSalt = randomBytes(16);
 const dashboardHash = scryptSync(dashboardPassword, dashboardSalt, 64);
@@ -504,6 +505,16 @@ async function listRecordings(dir = recordingsDir) {
 async function handle(request, response) {
   const url = new URL(request.url, `http://${request.headers.host || 'localhost'}`);
   const pathname = url.pathname;
+  const requestHost = request.headers.host?.toLowerCase().replace(/:80$/, '');
+  const publicHost = publicBaseUrl?.host.toLowerCase().replace(/:443$/, '');
+  if (publicBaseUrl?.protocol === 'https:' && requestHost === publicHost && !isSecureRequest(request)) {
+    response.writeHead(308, {
+      Location: `${publicBaseUrl.origin}${url.pathname}${url.search}`,
+      'Cache-Control': 'no-store',
+    });
+    response.end();
+    return;
+  }
   const sessionToken = sessionFrom(request);
   const currentSession = sessionToken ? sessions.get(sessionToken) : null;
 

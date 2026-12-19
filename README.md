@@ -62,7 +62,7 @@ Requisitos: Node.js 22+ e PowerShell. Na primeira execução, o inicializador ba
 
 3. Use **Testar portas e iniciar** no painel. O teste verifica somente portas locais; não confirma encaminhamento do roteador, CGNAT nem acesso externo. Pressione `Ctrl+C` no PowerShell para encerrar o painel e o MediaMTX.
 
-O painel local fica vinculado a `127.0.0.1:3000`; HLS e API do MediaMTX ficam em loopback. A entrada RTMP escuta em TCP 1935. Mantenha o atualizador No-IP funcionando e encaminhe TCP 1935 ao notebook. Para acesso externo ao painel, configure `PUBLIC_BASE_URL=https://dronecoppm.win`, mantenha o Caddy em execução e encaminhe TCP 80 e 443 ao notebook. A página local continua protegida por login; convidados devem receber QR codes de visualização. Libere as portas necessárias no Firewall do Windows. No modo Docker, o MediaMTX continua sendo gerenciado pelo Compose, não pelo botão local.
+O painel local fica vinculado a `127.0.0.1:3000`; HLS e API do MediaMTX ficam em loopback. A entrada RTMP escuta em TCP 1935. Mantenha o atualizador No-IP funcionando e encaminhe TCP 1935 ao notebook. Para acesso externo ao painel, configure `PUBLIC_BASE_URL=https://dronecoppm.win`, mantenha o Caddy em execução e encaminhe TCP 80 e 443 ao notebook. O domínio público configurado em HTTPS redireciona acessos HTTP para HTTPS; configure também o redirecionamento no proxy de borda para que credenciais enviadas por uma página HTTP nunca cheguem sem criptografia. A página local continua protegida por login; convidados devem receber QR codes de visualização. Libere as portas necessárias no Firewall do Windows. No modo Docker, o MediaMTX continua sendo gerenciado pelo Compose, não pelo botão local.
 
 ## Iniciar com Docker
 
