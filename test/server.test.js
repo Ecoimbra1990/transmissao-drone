@@ -212,6 +212,7 @@ test('protege o painel, autentica e encerra a sessão', async () => {
   const homepage = await api('/');
   assert.equal(homepage.status, 200);
   assert.match(await homepage.text(), /Vigia/);
+  assert.match(homepage.headers.get('content-security-policy'), /script-src 'self' https:\/\/static\.cloudflareinsights\.com/);
   assert.equal((await api('/api/media/status')).status, 401);
   const badLogin = await api('/api/login', {
     method: 'POST',
