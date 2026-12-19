@@ -213,6 +213,9 @@ test('protege o painel, autentica e encerra a sessão', async () => {
   assert.equal(homepage.status, 200);
   assert.match(await homepage.text(), /Vigia/);
   assert.match(homepage.headers.get('content-security-policy'), /script-src 'self' https:\/\/static\.cloudflareinsights\.com/);
+  const anonymousSession = await api('/api/session');
+  assert.equal(anonymousSession.status, 200);
+  assert.deepEqual(await anonymousSession.json(), { authenticated: false });
   assert.equal((await api('/api/media/status')).status, 401);
   const badLogin = await api('/api/login', {
     method: 'POST',
@@ -227,11 +230,15 @@ test('protege o painel, autentica e encerra a sessão', async () => {
   assert.equal(login.status, 200);
   cookie = login.headers.get('set-cookie').split(';')[0];
 
+  const authenticatedSession = await api('/api/session', { authenticated: true });
+  assert.equal(authenticatedSession.status, 200);
+  assert.equal((await authenticatedSession.json()).authenticated, true);
   assert.equal((await api('/api/media/status', { authenticated: true })).status, 200);
   assert.equal((await api('/api/media/start', { method: 'POST' })).status, 401);
   const logout = await api('/api/logout', { method: 'POST', authenticated: true });
   assert.equal(logout.status, 204);
   cookie = '';
+  assert.deepEqual(await (await api('/api/session')).json(), { authenticated: false });
   assert.equal((await api('/api/media/status')).status, 401);
 });
 
@@ -442,7 +449,9 @@ test('QR link libera somente o vídeo e pode ser revogado', async () => {
   });
   const secondLink = await replaced.json();
   assert.notEqual(secondLink.token, firstLink.token);
-  assert.equal((await api('/api/session', { cookie: viewerCookie })).status, 401);
+  const revokedSession = await api('/api/session', { cookie: viewerCookie });
+  assert.equal(revokedSession.status, 200);
+  assert.deepEqual(await revokedSession.json(), { authenticated: false });
   assert.equal((await api('/api/viewer-link-login', {
     method: 'POST',
     body: JSON.stringify({ token: firstLink.token }),

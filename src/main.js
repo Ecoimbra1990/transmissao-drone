@@ -402,9 +402,11 @@ function showLogin() {
 
 async function checkSession() {
   try {
-    await request('/api/session');
-  } catch {
+    const session = await request('/api/session');
+    if (!session.authenticated) showLogin();
+  } catch (error) {
     showLogin();
+    loginError.textContent = error.message;
   }
 }
 
@@ -962,7 +964,13 @@ async function initializeAccess() {
       return;
     }
   }
-  request('/api/session').then((session) => showDashboard(session.role, session)).catch(() => {});
+  request('/api/session').then((session) => {
+    if (session.authenticated) showDashboard(session.role, session);
+    else showLogin();
+  }).catch((error) => {
+    showLogin();
+    loginError.textContent = error.message;
+  });
 }
 
 initializeAccess();

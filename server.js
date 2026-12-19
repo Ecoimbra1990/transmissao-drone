@@ -587,7 +587,7 @@ async function handle(request, response) {
         role: currentSession.role,
         ...(currentSession.dronePath ? { dronePath: currentSession.dronePath, droneName: currentSession.droneName } : {}),
       })
-      : sendJson(response, 401, { error: 'Sessão encerrada.' });
+      : sendJson(response, 200, { authenticated: false });
   }
 
   if (pathname === '/api/logout' && request.method === 'POST') {
