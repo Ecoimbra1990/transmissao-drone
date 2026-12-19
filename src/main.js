@@ -1,10 +1,12 @@
 import Hls from 'hls.js/dist/hls.light.mjs';
 import L from 'leaflet';
 import QRCode from 'qrcode';
+import { supabase, supabaseEnabled, supabasePublishableKey, supabaseUrl } from './supabase.js';
 import 'leaflet/dist/leaflet.css';
 import './style.css';
 
 const app = document.querySelector('#app');
+const viewerSessionKey = 'vigia-viewer-session';
 let map;
 let marker;
 let hls;
@@ -25,7 +27,7 @@ app.innerHTML = `
       <p class="muted">Entre como administrador. Convidados acessam diretamente pelo QR code da transmissão.</p>
       <p class="form-error" id="share-error" role="alert"></p>
       <form id="login-form">
-        <label for="username">Usuário</label>
+        <label for="username">E-mail / usuário</label>
         <input id="username" name="username" autocomplete="username" required />
         <label for="password">Senha</label>
         <input id="password" name="password" type="password" autocomplete="current-password" required />
@@ -141,12 +143,68 @@ const placeholder = document.querySelector('#video-placeholder');
 const mapEmpty = document.querySelector('#map-empty');
 
 async function request(path, options = {}) {
+  if (supabaseEnabled) return requestSupabase(path, options);
   const response = await fetch(path, {
     ...options,
     headers: { ...(options.body ? { 'Content-Type': 'application/json' } : {}), ...options.headers },
   });
   if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error || 'Não foi possível concluir a solicitação.');
   return response.status === 204 ? null : response.json();
+}
+
+async function requestSupabase(path, options = {}) {
+  const method = options.method || 'GET';
+  const body = options.body ? JSON.parse(options.body) : undefined;
+
+  if (path === '/api/login' && method === 'POST') {
+    const { error } = await supabase.auth.signInWithPassword({
+      email: body.username,
+      password: body.password,
+    });
+    if (error) throw new Error('E-mail ou senha incorretos.');
+    try {
+      return await requestSupabase('/api/session');
+    } catch (error) {
+      await supabase.auth.signOut();
+      throw error;
+    }
+  }
+
+  if (path === '/api/logout' && method === 'POST') {
+    const viewerSession = sessionStorage.getItem(viewerSessionKey);
+    if (viewerSession) {
+      await fetch(`${supabaseUrl}/functions/v1/vigia-api${path}`, {
+        method,
+        headers: { apikey: supabasePublishableKey, 'x-viewer-session': viewerSession },
+      });
+    }
+    sessionStorage.removeItem(viewerSessionKey);
+    const { error } = await supabase.auth.signOut();
+    if (error) throw error;
+    return null;
+  }
+
+  const headers = {
+    apikey: supabasePublishableKey,
+    ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+    ...(options.headers || {}),
+  };
+  const { data: { session } } = await supabase.auth.getSession();
+  if (session?.access_token) headers.Authorization = `Bearer ${session.access_token}`;
+  const viewerSession = sessionStorage.getItem(viewerSessionKey);
+  if (viewerSession) headers['x-viewer-session'] = viewerSession;
+
+  const response = await fetch(`${supabaseUrl}/functions/v1/vigia-api${path}`, {
+    ...options,
+    headers,
+  });
+  const result = response.status === 204 ? null : await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(result?.error || 'Não foi possível concluir a solicitação.');
+
+  if (path === '/api/viewer-link-login' && result?.viewerSession) {
+    sessionStorage.setItem(viewerSessionKey, result.viewerSession);
+  }
+  return result;
 }
 
 function showDashboard(role) {
@@ -221,6 +279,11 @@ function initializeMap() {
 }
 
 function startVideo() {
+  if (supabaseEnabled) {
+    placeholder.querySelector('span').textContent = 'O servidor MediaMTX ainda precisa ser conectado ao painel.';
+    document.querySelector('#stream-info').textContent = 'Servidor de mídia não configurado';
+    return;
+  }
   const streamUrl = '/live/mavic3t/index.m3u8';
   if (Hls.isSupported()) {
     hls = new Hls({ lowLatencyMode: true });
@@ -278,6 +341,10 @@ async function loadStatus() {
 }
 
 async function loadRecordings() {
+  if (supabaseEnabled) {
+    document.querySelector('#recordings-list').innerHTML = '<div class="empty-recordings">As gravações dependem do servidor MediaMTX, ainda não conectado ao Pages.</div>';
+    return;
+  }
   try {
     const { recordings } = await request('/api/recordings');
     const list = document.querySelector('#recordings-list');

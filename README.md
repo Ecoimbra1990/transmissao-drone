@@ -17,7 +17,33 @@ O vídeo RTMP e a posição do drone são dados independentes. O painel **não**
 
 O administrador entra com `DASHBOARD_USER` e `DASHBOARD_PASSWORD`. No painel, clique em **Gerar QR code** e compartilhe a imagem ou o link. Ao abrir o link, o navegador do convidado é autenticado diretamente para assistir ao vídeo; ele não recebe acesso ao mapa, às gravações nem aos controles administrativos.
 
-O link é um segredo bearer e permanece ativo até ser revogado, substituído ou o servidor ser reiniciado. Gere um link novo para cada transmissão e revogue-o ao encerrar. A sessão de cada navegador expira após oito horas de inatividade. O token de acesso é enviado no fragmento do link (após `#`) para que não seja incluído na requisição inicial ao servidor. O QR usa o endereço aberto pelo administrador; para compartilhar por outro domínio, defina `PUBLIC_BASE_URL` no `.env`. O endereço precisa ser alcançável pelos convidados e, fora de uma rede local confiável, deve usar HTTPS.
+O link é um segredo bearer e permanece ativo até ser revogado ou substituído. No modo local Node.js, ele fica em memória e deixa de valer após reiniciar o servidor; com Supabase, o registro persiste no banco. A sessão de cada navegador expira após oito horas de inatividade. O token de acesso é enviado no fragmento do link (após `#`) para que não seja incluído na requisição inicial ao servidor. O QR usa o endereço aberto pelo administrador; para compartilhar por outro domínio, defina `PUBLIC_BASE_URL`. O endereço precisa ser alcançável pelos convidados e, fora de uma rede local confiável, deve usar HTTPS.
+
+## Supabase e Cloudflare Pages
+
+O frontend pode usar Supabase Auth e a Edge Function `vigia-api` para login administrativo, links QR e telemetria. O MediaMTX, a entrada RTMP, a reprodução HLS e os arquivos de gravação continuam exigindo um servidor de mídia separado; o Pages e as Edge Functions não substituem esse serviço.
+
+1. Configure `VITE_SUPABASE_URL` e `VITE_SUPABASE_PUBLISHABLE_KEY` nas variáveis de build do Cloudflare Pages. São valores públicos; nunca coloque a chave `service_role` ou uma secret key em variáveis `VITE_*`.
+2. No terminal do projeto, vincule o CLI ao projeto criado e aplique a migração:
+
+   ```powershell
+   npx supabase link --project-ref <project-ref>
+   npx supabase db push
+   npx supabase functions deploy vigia-api --no-verify-jwt
+   ```
+
+3. Crie o usuário administrador em Supabase Auth e desative novos cadastros públicos. No SQL Editor, autorize esse usuário na lista administrativa:
+
+   ```sql
+   insert into public.vigia_admins (user_id)
+   select id from auth.users where email = 'SEU_EMAIL'
+   on conflict (user_id) do nothing;
+   ```
+
+4. Configure `DJI_TELEMETRY_TOKEN` como secret da Edge Function no painel Supabase. Não use a chave publishable como proteção para a telemetria.
+5. Publique novamente o frontend no Pages. O login do painel nessa modalidade usa e-mail e senha do Supabase Auth.
+
+O QR e a telemetria passam a ser persistidos no Supabase. O painel ainda precisa de um gateway MediaMTX acessível para que convidados assistam ao vídeo e administradores vejam gravações. A integração desse gateway não é fornecida pelo Supabase.
 
 ## Iniciar no Windows sem Docker
 
