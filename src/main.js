@@ -148,7 +148,7 @@ app.innerHTML = `
       </section>
 
       <section class="panel recordings-panel" id="gravacoes">
-        <div class="panel-heading recordings-heading"><div><span class="eyebrow">ARQUIVO DA MISSÃO</span><h2>Gravações recentes</h2></div><span class="recording-note"><span class="record-icon">●</span> Gravação automática habilitada</span></div>
+        <div class="panel-heading recordings-heading"><div><span class="eyebrow">ARQUIVO DA MISSÃO</span><h2>Gravações recentes</h2></div><span class="recording-note"><span class="record-icon">●</span> Sob controle do administrador</span></div>
         <div class="recordings-list" id="recordings-list"><div class="empty-recordings">As gravações serão listadas aqui quando houver transmissões.</div></div>
       </section>
       <footer class="page-footer"><span>VIGIA <span class="brand-dot">.</span> &nbsp;PAINEL DE OPERAÇÕES</span><span>Cada transmissão é independente.</span></footer>
@@ -310,7 +310,12 @@ function renderDroneTiles(role) {
         <div class="drone-tile-actions">
           <button class="button button-secondary" data-copy-rtmp="${escapeHtml(drone.path)}" type="button">Copiar destino RTMP</button>
           <button class="button button-secondary" data-remove-drone="${escapeHtml(drone.path)}" type="button">Remover</button>
-        </div>` : ''}
+        </div>
+        ${!supabaseEnabled ? `
+          <div class="drone-recording-control">
+            <label><input type="checkbox" data-recording-toggle="${escapeHtml(drone.path)}" disabled><span>Gravar esta transmissão</span></label>
+            <small data-recording-state>Verificando configuração...</small>
+          </div>` : ''}` : ''}
     </article>`).join('');
 
   const select = document.querySelector('#share-drone-select');
@@ -321,6 +326,27 @@ function renderDroneTiles(role) {
 
   stopVideoPlayers();
   for (const drone of visibleDrones) startDroneVideo(drone);
+}
+
+async function loadRecordingSettings() {
+  const toggles = [...document.querySelectorAll('[data-recording-toggle]')];
+  if (!toggles.length) return;
+  try {
+    const { settings } = await request('/api/recording-settings');
+    for (const toggle of toggles) {
+      const enabled = settings[toggle.dataset.recordingToggle] === true;
+      toggle.checked = enabled;
+      toggle.disabled = false;
+      toggle.closest('.drone-recording-control').querySelector('[data-recording-state]').textContent = enabled
+        ? 'Ligada — desligar encerra a gravação atual.'
+        : 'Desligada — nenhum arquivo novo será criado.';
+    }
+  } catch (error) {
+    for (const toggle of toggles) {
+      toggle.disabled = true;
+      toggle.closest('.drone-recording-control').querySelector('[data-recording-state]').textContent = error.message;
+    }
+  }
 }
 
 function showDashboard(role, session = {}) {
@@ -345,6 +371,7 @@ function showDashboard(role, session = {}) {
   if (authTimer) clearInterval(authTimer);
   renderDroneTiles(role);
   if (role === 'admin') {
+    if (!supabaseEnabled) loadRecordingSettings();
     loadRecordings();
     recordingTimer = setInterval(loadRecordings, 30_000);
     if (supabaseEnabled) {
@@ -443,46 +470,101 @@ function startDroneVideo(drone) {
   const placeholder = tile?.querySelector('.video-placeholder');
   if (!tile || !video || !placeholder) return;
   const streamUrl = `/live/${encodeURIComponent(drone.path)}/index.m3u8`;
-  const player = { hls: null, video, retryTimer: null, ticketTimer: null, refreshing: false };
+  const player = { hls: null, video, retryTimer: null, ticketTimer: null, bufferingTimer: null, refreshing: false };
   hlsPlayers.set(drone.path, player);
+  const feedState = tile.querySelector('[data-feed-state]');
+  const liveTag = tile.querySelector('.video-live-tag');
+  const placeholderMessage = placeholder.querySelector('span');
+  const markLive = () => {
+    clearTimeout(player.bufferingTimer);
+    placeholder.classList.add('hidden');
+    liveTag.classList.add('visible');
+    feedState.textContent = 'AO VIVO';
+    updateLiveSummary();
+  };
+  const showWaiting = (message) => {
+    placeholderMessage.textContent = message;
+    placeholder.classList.remove('hidden');
+    liveTag.classList.remove('visible');
+    feedState.textContent = message;
+    updateLiveSummary();
+  };
+  const scheduleWaiting = (message) => {
+    clearTimeout(player.bufferingTimer);
+    player.bufferingTimer = setTimeout(() => showWaiting(message), 2500);
+  };
+  const retryStream = () => {
+    if (!hlsPlayers.has(drone.path)) return;
+    if (supabaseEnabled) {
+      refreshCloudPlayer(drone, player, tile, placeholder);
+    } else if (player.hls) {
+      player.hls.loadSource(streamUrl);
+      player.hls.startLoad();
+    } else {
+      video.src = streamUrl;
+      video.load();
+    }
+  };
+  const scheduleRetry = () => {
+    clearTimeout(player.retryTimer);
+    player.retryTimer = setTimeout(retryStream, 5000);
+  };
+  const requestPlayback = () => {
+    const playback = video.play();
+    playback?.catch((error) => {
+      if (error.name === 'NotAllowedError') {
+        placeholder.classList.add('hidden');
+        liveTag.classList.remove('visible');
+        feedState.textContent = 'Pressione reproduzir para iniciar.';
+        updateLiveSummary();
+        return;
+      }
+      showWaiting('Não foi possível iniciar o vídeo neste navegador.');
+    });
+  };
+  video.addEventListener('playing', markLive);
+  video.addEventListener('waiting', () => {
+    if (!video.paused && video.readyState < HTMLMediaElement.HAVE_FUTURE_DATA) {
+      scheduleWaiting('Reconectando ao fluxo de vídeo...');
+    }
+  });
+  video.addEventListener('loadedmetadata', () => {
+    if (!player.hls) requestPlayback();
+  });
+  video.addEventListener('error', () => {
+    if (player.hls) return;
+    scheduleWaiting('Aguardando sinal; tentando reconectar...');
+    scheduleRetry();
+  });
+  video.addEventListener('ended', () => {
+    if (player.hls) return;
+    scheduleWaiting('Transmissão interrompida; tentando reconectar...');
+    scheduleRetry();
+  });
   if (Hls.isSupported()) {
     const hls = new Hls({ lowLatencyMode: true });
     player.hls = hls;
     hls.attachMedia(video);
     hls.on(Hls.Events.MANIFEST_PARSED, () => {
-      placeholder.classList.add('hidden');
-      tile.querySelector('.video-live-tag').classList.add('visible');
-      tile.querySelector('[data-feed-state]').textContent = 'AO VIVO';
-      updateLiveSummary();
+      requestPlayback();
     });
     hls.on(Hls.Events.ERROR, (_event, data) => {
       if (data.fatal) {
-        placeholder.classList.remove('hidden');
-        tile.querySelector('.video-live-tag').classList.remove('visible');
-        tile.querySelector('[data-feed-state]').textContent = 'Aguardando sinal';
-        updateLiveSummary();
+        scheduleWaiting('Aguardando sinal; tentando reconectar...');
         hls.stopLoad();
-        clearTimeout(player.retryTimer);
-        player.retryTimer = setTimeout(() => {
-          if (supabaseEnabled) refreshCloudPlayer(drone, player, tile, placeholder);
-          else {
-            hls.loadSource(streamUrl);
-            hls.startLoad();
-          }
-        }, 5000);
+        scheduleRetry();
       }
     });
     if (supabaseEnabled) refreshCloudPlayer(drone, player, tile, placeholder);
     else hls.loadSource(streamUrl);
   } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
     if (supabaseEnabled) refreshCloudPlayer(drone, player, tile, placeholder);
-    else video.src = streamUrl;
-    video.addEventListener('loadedmetadata', () => {
-      placeholder.classList.add('hidden');
-      tile.querySelector('.video-live-tag').classList.add('visible');
-      tile.querySelector('[data-feed-state]').textContent = 'AO VIVO';
-      updateLiveSummary();
-    }, { once: true });
+    else {
+      video.src = streamUrl;
+      video.load();
+    }
+  } else {
+    showWaiting('Este navegador não oferece suporte à reprodução HLS.');
   }
 }
 
@@ -729,6 +811,30 @@ document.querySelector('#add-drone-button').addEventListener('click', async () =
 });
 
 document.querySelector('#drone-grid').addEventListener('change', async (event) => {
+  const recordingToggle = event.target.closest('[data-recording-toggle]');
+  if (recordingToggle) {
+    const enabled = recordingToggle.checked;
+    const state = recordingToggle.closest('.drone-recording-control').querySelector('[data-recording-state]');
+    recordingToggle.disabled = true;
+    state.textContent = enabled ? 'Ativando gravação...' : 'Encerrando gravação...';
+    try {
+      const result = await request('/api/recording-settings', {
+        method: 'POST',
+        body: JSON.stringify({ dronePath: recordingToggle.dataset.recordingToggle, enabled }),
+      });
+      recordingToggle.checked = result.enabled;
+      state.textContent = result.enabled
+        ? 'Ligada — desligar encerra a gravação atual.'
+        : 'Desligada — nenhum arquivo novo será criado.';
+    } catch (error) {
+      recordingToggle.checked = !enabled;
+      state.textContent = error.message;
+    } finally {
+      recordingToggle.disabled = false;
+    }
+    return;
+  }
+
   const input = event.target.closest('[data-drone-name]');
   if (!input) return;
   const drone = droneList.find((item) => item.path === input.dataset.droneName);

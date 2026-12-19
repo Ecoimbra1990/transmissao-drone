@@ -95,6 +95,6 @@ O botão WhatsApp abre uma conversa com o link preenchido; o operador sempre con
 
 ## Gravações e configuração
 
-MediaMTX grava em `./recordings/<caminho-do-drone>/` em segmentos de cinco minutos e apaga gravações com mais de sete dias. Ajuste `recordSegmentDuration` e `recordDeleteAfter` em `mediamtx.yml` conforme a política de retenção e o espaço disponível. Proteja a pasta de gravações e faça backups conforme as regras da unidade.
+As gravações são opcionais e começam desligadas. No painel local, o administrador pode ativar ou desativar a gravação individualmente em cada drone; ao desligar, a gravação em andamento é encerrada sem interromper o vídeo. Arquivos já criados são preservados. MediaMTX salva em `./recordings/<caminho-do-drone>/`, em segmentos de cinco minutos, e apaga gravações com mais de sete dias. Ajuste `recordSegmentDuration` e `recordDeleteAfter` em `mediamtx.yml` conforme a política de retenção e o espaço disponível. Proteja a pasta de gravações e faça backups conforme as regras da unidade.
 
 Antes de produção, configure um gateway HTTPS aprovado para os convidados, faça rotação de segredos e defina uma política de retenção. O painel local usa credenciais configuradas no `.env`; a hospedagem Pages usa Supabase Auth.

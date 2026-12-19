@@ -12,9 +12,10 @@ apiAddress: :9997
 
 authMethod: http
 authHTTPAddress: http://127.0.0.1:3000/api/media-auth
-authHTTPExclude: []
+authHTTPExclude:
+  - action: api
 
-record: yes
+record: no
 recordPath: /recordings/%path/%Y-%m-%d_%H-%M-%S-%f
 recordFormat: fmp4
 recordSegmentDuration: 5m

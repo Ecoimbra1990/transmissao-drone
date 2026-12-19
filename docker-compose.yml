@@ -7,6 +7,8 @@ services:
     environment:
       PORT: 3000
       MTX_HLS_ORIGIN: http://mediamtx:8888
+      MTX_API_URL: http://mediamtx:9997
+      MTX_RECORDPATH: /recordings/%path/%Y-%m-%d_%H-%M-%S-%f
       RECORDINGS_DIR: /recordings
     ports:
       - "3000:3000"

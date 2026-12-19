@@ -22,6 +22,8 @@ const sessions = new Map();
 const loginAttempts = new Map();
 const activeViewerTokens = new Map();
 const viewerTokens = new Map();
+let recordingSettingsInitialized = false;
+let recordingSettingsInitialization = null;
 let mediaProcess = null;
 let mediaStartError = '';
 const viewerUser = process.env.MTX_VIEWER_USER || '';
@@ -31,6 +33,18 @@ const dashboardPassword = process.env.DASHBOARD_PASSWORD || '';
 const rtmpToken = process.env.DJI_RTMP_TOKEN || '';
 const streamTicketSecret = process.env.STREAM_TICKET_SECRET || '';
 const hlsOrigin = process.env.MTX_HLS_ORIGIN || 'http://127.0.0.1:8888';
+let mediaApiUrl;
+try {
+  const configuredMediaApi = new URL(process.env.MTX_API_URL || 'http://127.0.0.1:9997');
+  if (!['http:', 'https:'].includes(configuredMediaApi.protocol)
+    || configuredMediaApi.username || configuredMediaApi.password
+    || configuredMediaApi.pathname !== '/' || configuredMediaApi.search || configuredMediaApi.hash) {
+    throw new Error();
+  }
+  mediaApiUrl = configuredMediaApi.origin;
+} catch {
+  throw new Error('MTX_API_URL deve conter somente a origem da API do MediaMTX.');
+}
 
 if (!dashboardUser || dashboardPassword.length < 12) {
   throw new Error('Configure DASHBOARD_USER e DASHBOARD_PASSWORD (mínimo 12 caracteres) antes de iniciar.');
@@ -165,7 +179,7 @@ function compareSecret(candidate, expected) {
 }
 
 function validDronePath(value) {
-  return typeof value === 'string' && /^[a-z0-9][a-z0-9_-]{0,31}$/.test(value);
+  return typeof value === 'string' && value !== 'all_others' && /^[a-z0-9][a-z0-9_-]{0,31}$/.test(value);
 }
 
 function validStreamTicket(token, dronePath) {
@@ -287,6 +301,115 @@ async function mediaPortStatus() {
     port: portNumber,
     available: await portAvailable(portNumber),
   })));
+}
+
+async function mediaApiRequest(path, options = {}) {
+  let response;
+  try {
+    response = await fetch(new URL(path, `${mediaApiUrl}/`), {
+      ...options,
+      headers: {
+        ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+        ...options.headers,
+      },
+    });
+  } catch (error) {
+    const apiError = new Error(`Não foi possível conectar à API do MediaMTX: ${error.message}`);
+    apiError.status = 503;
+    throw apiError;
+  }
+
+  let result;
+  try {
+    result = await response.json();
+  } catch {
+    result = null;
+  }
+  if (!response.ok) {
+    const apiError = new Error(result?.error || `A API do MediaMTX respondeu ${response.status}.`);
+    apiError.status = response.status;
+    throw apiError;
+  }
+  return result;
+}
+
+async function listMediaPathConfigs() {
+  const configs = [];
+  let pageCount = 1;
+  for (let page = 0; page < pageCount; page += 1) {
+    const result = await mediaApiRequest(`/v3/config/paths/list?page=${page}&itemsPerPage=100`);
+    if (!Array.isArray(result.items) || !Number.isInteger(result.pageCount)) {
+      throw new Error('A API do MediaMTX retornou configurações de caminhos inválidas.');
+    }
+    configs.push(...result.items);
+    pageCount = result.pageCount;
+  }
+  return configs;
+}
+
+async function getMediaPathConfig(path) {
+  try {
+    const config = await mediaApiRequest(`/v3/config/paths/get/${encodeURIComponent(path)}`);
+    if (!config || typeof config !== 'object' || Array.isArray(config)) {
+      throw new Error('A API do MediaMTX retornou uma configuração de caminho inválida.');
+    }
+    return config;
+  } catch (error) {
+    if (error.status === 404) return null;
+    throw error;
+  }
+}
+
+async function setMediaPathRecording(path, enabled) {
+  const pathConfig = await getMediaPathConfig(path);
+  if (pathConfig) {
+    await mediaApiRequest(`/v3/config/paths/patch/${encodeURIComponent(path)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ record: enabled }),
+    });
+    return;
+  }
+  if (!enabled) return;
+
+  await mediaApiRequest(`/v3/config/paths/add/${encodeURIComponent(path)}`, {
+    method: 'POST',
+    body: JSON.stringify({
+      record: true,
+      recordPath: process.env.MTX_RECORDPATH || '/recordings/%path/%Y-%m-%d_%H-%M-%S-%f',
+      recordFormat: 'fmp4',
+      recordSegmentDuration: '5m',
+      recordDeleteAfter: '168h',
+    }),
+  });
+}
+
+async function ensureRecordingSettingsInitialized() {
+  if (recordingSettingsInitialized) return;
+  if (!recordingSettingsInitialization) {
+    recordingSettingsInitialization = (async () => {
+      const configs = await listMediaPathConfigs();
+      for (const config of configs) {
+        if (config.name !== 'all_others' && !validDronePath(config.name)) continue;
+        if (config.record === true) await setMediaPathRecording(config.name, false);
+      }
+      recordingSettingsInitialized = true;
+    })();
+  }
+
+  try {
+    await recordingSettingsInitialization;
+  } catch (error) {
+    recordingSettingsInitialization = null;
+    throw error;
+  }
+}
+
+async function getRecordingSettings() {
+  await ensureRecordingSettingsInitialized();
+  const configs = await listMediaPathConfigs();
+  return Object.fromEntries(configs
+    .filter((config) => config.name !== 'all_others' && validDronePath(config.name))
+    .map((config) => [config.name, config.record === true]));
 }
 
 async function startMediaMtx() {
@@ -461,6 +584,38 @@ async function handle(request, response) {
     return sendJson(response, 204, null, {
       'Set-Cookie': sessionCookie('', request, 0),
     });
+  }
+
+  if (pathname === '/api/recording-settings') {
+    if (!sessionToken) return sendJson(response, 401, { error: 'Sessão encerrada.' });
+    if (currentSession?.role !== 'admin') return sendJson(response, 403, { error: 'Apenas o administrador pode controlar gravações.' });
+    if (request.method === 'GET') {
+      try {
+        return sendJson(response, 200, { settings: await getRecordingSettings() });
+      } catch (error) {
+        return sendJson(response, error.status || 503, { error: error.message });
+      }
+    }
+    if (request.method === 'POST') {
+      let payload;
+      try {
+        payload = await readJson(request);
+      } catch {
+        return sendJson(response, 400, { error: 'Configuração de gravação inválida.' });
+      }
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)
+        || !validDronePath(payload.dronePath) || typeof payload.enabled !== 'boolean') {
+        return sendJson(response, 400, { error: 'Identificador de drone ou estado de gravação inválido.' });
+      }
+      try {
+        await ensureRecordingSettingsInitialized();
+        await setMediaPathRecording(payload.dronePath, payload.enabled);
+        return sendJson(response, 200, { dronePath: payload.dronePath, enabled: payload.enabled });
+      } catch (error) {
+        return sendJson(response, error.status || 503, { error: error.message });
+      }
+    }
+    return sendJson(response, 405, { error: 'Método não permitido.' });
   }
 
   if (pathname === '/api/media/status' && request.method === 'GET') {

@@ -11,6 +11,9 @@ let origin;
 let cookie;
 let hlsServer;
 let hlsOrigin;
+let mediaApiServer;
+let mediaApiOrigin;
+const mediaPathConfigs = new Map();
 const streamTicketSecret = 'test-stream-ticket-secret-with-at-least-32-characters';
 
 async function getFreePort() {
@@ -80,6 +83,52 @@ before(async () => {
   await once(hlsServer, 'listening');
   hlsOrigin = `http://127.0.0.1:${hlsServer.address().port}`;
 
+  mediaPathConfigs.clear();
+  mediaPathConfigs.set('all_others', { name: 'all_others', record: false });
+  mediaApiServer = createHttpServer(async (request, response) => {
+    const requestUrl = new URL(request.url, 'http://localhost');
+    const writeJson = (status, body) => {
+      response.writeHead(status, { 'Content-Type': 'application/json' });
+      response.end(JSON.stringify(body));
+    };
+    if (requestUrl.pathname === '/v3/config/paths/list' && request.method === 'GET') {
+      const items = [...mediaPathConfigs.values()];
+      return writeJson(200, {
+        items,
+        itemCount: items.length,
+        pageCount: Math.ceil(items.length / 100),
+      });
+    }
+
+    const match = requestUrl.pathname.match(/^\/v3\/config\/paths\/(get|add|patch)\/(.+)$/);
+    if (!match) return writeJson(404, { error: 'API route not found.' });
+    const [, action, encodedName] = match;
+    const name = decodeURIComponent(encodedName);
+    if (action === 'get' && request.method === 'GET') {
+      const config = mediaPathConfigs.get(name);
+      return config ? writeJson(200, config) : writeJson(404, { error: 'Path not found.' });
+    }
+
+    let payload = '';
+    for await (const chunk of request) payload += chunk;
+    const configPatch = payload ? JSON.parse(payload) : {};
+    if (action === 'add' && request.method === 'POST') {
+      if (mediaPathConfigs.has(name)) return writeJson(400, { error: 'Path already exists.' });
+      mediaPathConfigs.set(name, { ...configPatch, name });
+      return writeJson(200, { status: 'ok' });
+    }
+    if (action === 'patch' && request.method === 'PATCH') {
+      const config = mediaPathConfigs.get(name);
+      if (!config) return writeJson(404, { error: 'Path not found.' });
+      mediaPathConfigs.set(name, { ...config, ...configPatch, name });
+      return writeJson(200, { status: 'ok' });
+    }
+    return writeJson(405, { error: 'Method not allowed.' });
+  });
+  mediaApiServer.listen(0, '127.0.0.1');
+  await once(mediaApiServer, 'listening');
+  mediaApiOrigin = `http://127.0.0.1:${mediaApiServer.address().port}`;
+
   const port = await getFreePort();
   origin = `http://127.0.0.1:${port}`;
   serverProcess = spawn(process.execPath, ['server.js'], {
@@ -93,6 +142,7 @@ before(async () => {
       MTX_VIEWER_USER: 'test-viewer',
       MTX_VIEWER_PASSWORD: 'test-viewer-password',
       MTX_HLS_ORIGIN: hlsOrigin,
+      MTX_API_URL: mediaApiOrigin,
       STREAM_TICKET_SECRET: streamTicketSecret,
       MEDIA_CONTROL_ENABLED: 'true',
       MEDIAMTX_EXECUTABLE: `${process.cwd()}\\missing-mediamtx.exe`,
@@ -132,6 +182,11 @@ after(async () => {
   if (hlsServer) {
     const closed = once(hlsServer, 'close');
     hlsServer.close();
+    await closed;
+  }
+  if (mediaApiServer) {
+    const closed = once(mediaApiServer, 'close');
+    mediaApiServer.close();
     await closed;
   }
 });
@@ -258,6 +313,43 @@ test('lista gravações somente para uma sessão autenticada', async () => {
   assert.deepEqual((await response.json()).recordings, []);
 });
 
+test('gravação começa desligada, pode ser controlada por drone e para sem parar o vídeo', async () => {
+  assert.equal((await api('/api/recording-settings')).status, 401);
+  await signIn();
+
+  mediaPathConfigs.set('all_others', { name: 'all_others', record: true });
+  mediaPathConfigs.set('mavic3t', { name: 'mavic3t', record: true });
+  const initial = await api('/api/recording-settings', { authenticated: true });
+  assert.equal(initial.status, 200);
+  assert.deepEqual((await initial.json()).settings, { mavic3t: false });
+  assert.equal(mediaPathConfigs.get('all_others').record, false);
+  assert.equal(mediaPathConfigs.get('mavic3t').record, false);
+
+  const enabled = await api('/api/recording-settings', {
+    method: 'POST',
+    body: JSON.stringify({ dronePath: 'drone-2', enabled: true }),
+    authenticated: true,
+  });
+  assert.equal(enabled.status, 200);
+  assert.equal(mediaPathConfigs.get('drone-2').record, true);
+  assert.equal(mediaPathConfigs.get('drone-2').recordFormat, 'fmp4');
+
+  const disabled = await api('/api/recording-settings', {
+    method: 'POST',
+    body: JSON.stringify({ dronePath: 'drone-2', enabled: false }),
+    authenticated: true,
+  });
+  assert.equal(disabled.status, 200);
+  assert.equal(mediaPathConfigs.get('drone-2').record, false);
+
+  const reservedPath = await api('/api/recording-settings', {
+    method: 'POST',
+    body: JSON.stringify({ dronePath: 'all_others', enabled: true }),
+    authenticated: true,
+  });
+  assert.equal(reservedPath.status, 400);
+});
+
 test('não permite acessar vídeo sem sessão', async () => {
   const response = await api('/live/mavic3t/index.m3u8');
   assert.equal(response.status, 401);
@@ -315,6 +407,7 @@ test('QR link libera somente o vídeo e pode ser revogado', async () => {
   const viewerCookie = viewerLogin.headers.get('set-cookie').split(';')[0];
   assert.equal((await api('/api/media/status', { cookie: viewerCookie })).status, 403);
   assert.equal((await api('/api/recordings', { cookie: viewerCookie })).status, 403);
+  assert.equal((await api('/api/recording-settings', { cookie: viewerCookie })).status, 403);
   assert.equal((await api('/live/mavic3t/index.m3u8', { cookie: viewerCookie })).status, 404);
   assert.equal((await api('/api/access-link', { cookie: viewerCookie })).status, 403);
 
