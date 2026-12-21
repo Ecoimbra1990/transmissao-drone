@@ -104,6 +104,16 @@ before(async () => {
       response.writeHead(status, { 'Content-Type': 'application/json' });
       response.end(JSON.stringify(body));
     };
+    if (requestUrl.pathname === '/v3/paths/list' && request.method === 'GET') {
+      const items = [...mediaPathConfigs.values()]
+        .filter((config) => config.ready === true || config.online === true)
+        .map((config) => ({ name: config.name, ready: config.ready, online: config.online, tracks: config.tracks || [] }));
+      return writeJson(200, {
+        items,
+        itemCount: items.length,
+        pageCount: Math.ceil(items.length / 100),
+      });
+    }
     if (requestUrl.pathname === '/v3/config/paths/list' && request.method === 'GET') {
       const items = [...mediaPathConfigs.values()];
       return writeJson(200, {
@@ -416,6 +426,44 @@ test('valida ticket de vídeo, limita caminho e propaga o ticket aos segmentos H
   });
   assert.equal(preflight.status, 204);
   assert.equal(preflight.headers.get('access-control-allow-origin'), '*');
+});
+
+test('lista somente streams ativos e restringe a lista do convidado ao seu drone', async () => {
+  mediaPathConfigs.set('drone-2', {
+    name: 'drone-2', ready: true, online: true, record: false,
+    tracks: ['H264/MPEG-4 video'],
+  });
+  await signIn();
+  const adminStreams = await api('/api/live-streams', { authenticated: true });
+  assert.equal(adminStreams.status, 200);
+  assert.deepEqual((await adminStreams.json()).streams, [{ path: 'drone-2', hasAudio: false }]);
+
+  const generated = await api('/api/access-link', {
+    method: 'POST',
+    body: JSON.stringify({ dronePath: 'drone-2', droneName: 'Drone 2' }),
+    authenticated: true,
+  });
+  const firstLink = await generated.json();
+  const viewerLogin = await api('/api/viewer-link-login', {
+    method: 'POST',
+    body: JSON.stringify({ token: firstLink.token }),
+  });
+  const viewerCookie = viewerLogin.headers.get('set-cookie').split(';')[0];
+  const viewerStreams = await api('/api/live-streams', { cookie: viewerCookie });
+  assert.equal(viewerStreams.status, 200);
+  assert.deepEqual((await viewerStreams.json()).streams, [{ path: 'drone-2', hasAudio: false }]);
+
+  mediaPathConfigs.set('mavic3t', {
+    name: 'mavic3t', ready: true, online: true, record: false,
+    tracks: ['H264/MPEG-4 video', 'AAC audio'],
+  });
+  const mixed = await api('/api/live-streams', { cookie: viewerCookie });
+  assert.deepEqual((await mixed.json()).streams, [{ path: 'drone-2', hasAudio: false }]);
+  const all = await api('/api/live-streams', { authenticated: true });
+  assert.deepEqual((await all.json()).streams, [
+    { path: 'mavic3t', hasAudio: true },
+    { path: 'drone-2', hasAudio: false },
+  ]);
 });
 
 test('QR link libera somente o vídeo e pode ser revogado', async () => {

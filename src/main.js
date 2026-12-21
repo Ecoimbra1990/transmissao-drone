@@ -24,6 +24,9 @@ const hlsPlayers = new Map();
 let screenCount = loadScreenCount();
 let fullscreenAll = loadFullscreenAll();
 let fullscreenAllActive = false;
+let liveStreams = [];
+let liveStreamKeys = '';
+let liveStreamTimer;
 let mediaTimer;
 let recordingTimer;
 let clockTimer;
@@ -97,7 +100,7 @@ app.innerHTML = `
       </header>
 
       <section class="status-strip">
-        <div class="status-item"><span class="status-icon">◉</span><div><small>DRONES CONFIGURADOS</small><strong id="drone-count">1</strong></div></div>
+        <div class="status-item"><span class="status-icon">◉</span><div><small>TRANSMISSÕES ATIVAS</small><strong id="drone-count">0</strong></div></div>
         <div class="status-item"><span class="status-icon">↗</span><div><small>PROTOCOLO</small><strong>RTMP / HLS</strong></div></div>
         <div class="status-item"><span class="status-icon">⌖</span><div><small>VISUALIZAÇÃO</small><strong>Multitela</strong></div></div>
         <div class="status-live"><span class="live-dot" id="live-dot"></span><span id="live-label">AGUARDANDO TRANSMISSÃO</span></div>
@@ -317,16 +320,30 @@ function currentShareDrone() {
     || defaultDrones[0];
 }
 
+function configuredDrone(path) {
+  return droneList.find((drone) => drone.path === path) || { path, name: path };
+}
+
+function activeDrones(role) {
+  if (supabaseEnabled) {
+    return role === 'viewer' && activeViewerDrone ? [activeViewerDrone] : droneList;
+  }
+  if (role === 'viewer' && activeViewerDrone) {
+    return liveStreams.some((stream) => stream.path === activeViewerDrone.path) ? [activeViewerDrone] : [];
+  }
+  return liveStreams.map((stream) => ({ ...configuredDrone(stream.path), live: true }));
+}
+
 function renderDroneTiles(role) {
-  const availableDrones = role === 'viewer' && activeViewerDrone ? [activeViewerDrone] : droneList;
+  const availableDrones = activeDrones(role);
   const screenSelect = document.querySelector('#screen-count-select');
   const fullscreenToggle = document.querySelector('#fullscreen-all-toggle');
-  const screenCountLimit = Math.min(availableDrones.length, 9);
+  const screenCountLimit = Math.max(1, Math.min(availableDrones.length, 9));
   screenSelect.innerHTML = Array.from({ length: screenCountLimit }, (_, index) => {
     const count = index + 1;
     return `<option value="${count}">${count} ${count === 1 ? 'tela' : 'telas'}</option>`;
   }).join('');
-  screenCount = Math.min(screenCount, screenCountLimit);
+  screenCount = Math.max(1, Math.min(screenCount, screenCountLimit));
   screenSelect.value = String(screenCount);
   screenSelect.disabled = availableDrones.length < 2 || (fullscreenAllActive && fullscreenAll);
   fullscreenToggle.checked = fullscreenAll;
@@ -341,15 +358,19 @@ function renderDroneTiles(role) {
   document.querySelector('#remote-media-notice').classList.toggle('hidden', localPanel);
   grid.style.setProperty('--split-columns', String(Math.ceil(Math.sqrt(visibleDrones.length)) || 1));
   const summary = document.querySelector('#split-summary');
-  if (fullscreenAllActive && fullscreenAll) {
-    summary.textContent = `Tela cheia com todas as ${visibleDrones.length} transmissões.`;
+  if (!visibleDrones.length) {
+    summary.textContent = role === 'viewer'
+      ? 'Aguardando o operador iniciar esta transmissão.'
+      : 'Nenhuma transmissão ativa. Os players aparecem automaticamente quando um drone conectar.';
+  } else if (fullscreenAllActive && fullscreenAll) {
+    summary.textContent = `Tela cheia com todas as ${visibleDrones.length} transmissões ativas.`;
   } else if (availableDrones.length > visibleDrones.length) {
-    summary.textContent = `Exibindo ${visibleDrones.length} de ${availableDrones.length} transmissões, na ordem da lista.`;
+    summary.textContent = `Exibindo ${visibleDrones.length} de ${availableDrones.length} transmissões ativas.`;
   } else {
-    summary.textContent = `${visibleDrones.length} ${visibleDrones.length === 1 ? 'transmissão disponível' : 'transmissões disponíveis'} na multitela.`;
+    summary.textContent = `${visibleDrones.length} ${visibleDrones.length === 1 ? 'transmissão ativa' : 'transmissões ativas'} na multitela.`;
   }
 
-  grid.innerHTML = visibleDrones.map((drone) => `
+  grid.innerHTML = visibleDrones.length ? visibleDrones.map((drone) => `
     <article class="drone-tile" data-drone-path="${escapeHtml(drone.path)}">
       <div class="drone-tile-heading">
         <div>
@@ -362,12 +383,10 @@ function renderDroneTiles(role) {
         <span class="drone-feed-state" data-feed-state>Aguardando sinal</span>
       </div>
       <div class="video-frame drone-video-frame">
-        <video class="drone-video" controls autoplay muted playsinline></video>
+        <video class="drone-video" controls autoplay muted playsinline preload="auto"></video>
         <div class="video-placeholder">
-          <div class="signal-icon">◉</div><strong>Aguardando transmissão</strong>
-          <span>${supabaseEnabled
-            ? (mediaGatewayUrl ? 'Aguardando o fluxo RTMP no gateway de vídeo.' : 'Configure o gateway HTTPS nas variáveis do Cloudflare Pages.')
-            : 'Inicie o MediaMTX e publique o RTMP para este caminho.'}</span>
+          <div class="signal-icon">?</div><strong>Conectando...</strong>
+          <span>Transmissão detectada. Iniciando o player automaticamente.</span>
         </div>
         <span class="video-live-tag"><i></i> AO VIVO</span>
       </div>
@@ -389,7 +408,14 @@ function renderDroneTiles(role) {
             <label><input type="checkbox" data-recording-toggle="${escapeHtml(drone.path)}" disabled><span>Gravar esta transmissão</span></label>
             <small data-recording-state>Verificando configuração...</small>
           </div>` : ''}` : ''}
-    </article>`).join('');
+    </article>`).join('') : `
+    <div class="empty-monitor">
+      <div class="signal-icon">?</div>
+      <strong>${role === 'viewer' ? 'Aguardando transmissão' : 'Nenhuma transmissão ativa'}</strong>
+      <span>${role === 'viewer'
+        ? 'O vídeo aparecerá automaticamente quando o operador iniciar.'
+        : 'Quando o operador conectar o link no controle e publicar no RTMP, o player aparece aqui automaticamente.'}</span>
+    </div>`;
 
   const select = document.querySelector('#share-drone-select');
   const selectedPath = select.value;
@@ -442,6 +468,7 @@ function showDashboard(role, session = {}) {
   clockTimer = setInterval(setTime, 30_000);
   if (recordingTimer) clearInterval(recordingTimer);
   if (mediaTimer) clearInterval(mediaTimer);
+  if (liveStreamTimer) clearInterval(liveStreamTimer);
   if (authTimer) clearInterval(authTimer);
   renderDroneTiles(role);
   if (role === 'admin') {
@@ -457,7 +484,18 @@ function showDashboard(role, session = {}) {
     }
     if (localPanel) {
       loadMediaStatus();
+      loadLiveStreams();
       mediaTimer = setInterval(loadMediaStatus, 5000);
+      liveStreamTimer = setInterval(loadLiveStreams, 2000);
+    }
+  }
+  if (role === 'viewer') {
+    if (supabaseEnabled) {
+      liveStreams = [activeViewerDrone];
+      renderDroneTiles(role);
+    } else {
+      loadLiveStreams();
+      liveStreamTimer = setInterval(loadLiveStreams, 2000);
     }
   }
   authTimer = setInterval(checkSession, 30_000);
@@ -467,8 +505,11 @@ function showLogin() {
   if (mediaTimer) clearInterval(mediaTimer);
   if (recordingTimer) clearInterval(recordingTimer);
   if (clockTimer) clearInterval(clockTimer);
+  if (liveStreamTimer) clearInterval(liveStreamTimer);
   if (authTimer) clearInterval(authTimer);
   stopVideoPlayers();
+  liveStreams = [];
+  liveStreamKeys = '';
   dashboard.classList.add('hidden');
   dashboard.classList.remove('viewer-mode');
   loginScreen.classList.remove('hidden');
@@ -667,7 +708,19 @@ function startDroneVideo(drone) {
     scheduleRetry();
   });
   if (Hls.isSupported()) {
-    const hls = new Hls({ lowLatencyMode: true });
+    const hls = new Hls({
+      lowLatencyMode: true,
+      liveSyncDurationCount: 1,
+      liveMaxLatencyDurationCount: 4,
+      liveDurationInfinity: true,
+      backBufferLength: 15,
+      maxBufferLength: 10,
+      maxLiveSyncPlaybackRate: 1.5,
+      manifestLoadingMaxRetry: 20,
+      manifestLoadingRetryDelay: 500,
+      levelLoadingRetryDelay: 500,
+      fragLoadingRetryDelay: 500,
+    });
     player.hls = hls;
     hls.attachMedia(video);
     hls.on(Hls.Events.MANIFEST_PARSED, () => {
@@ -677,11 +730,14 @@ function startDroneVideo(drone) {
     hls.on(Hls.Events.FRAG_LOADED, updateNetworkStatus);
     hls.on(Hls.Events.LEVELS_UPDATED, () => populateQualities(hls));
     hls.on(Hls.Events.ERROR, (_event, data) => {
-      if (data.fatal) {
-        scheduleWaiting('Aguardando sinal; tentando reconectar...');
-        hls.stopLoad();
-        scheduleRetry();
+      if (!data.fatal) return;
+      if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+        hls.recoverMediaError();
+        return;
       }
+      scheduleWaiting('Reconectando ao fluxo de vídeo...');
+      hls.stopLoad();
+      scheduleRetry();
     });
     if (supabaseEnabled) refreshCloudPlayer(drone, player, tile, placeholder);
     else hls.loadSource(streamUrl);
@@ -731,6 +787,25 @@ async function loadMediaStatus() {
   } catch (error) {
     statusText.textContent = error.message;
   }
+}
+
+async function loadLiveStreams() {
+  if (supabaseEnabled) return;
+  try {
+    const result = await request('/api/live-streams');
+    const streams = Array.isArray(result.streams) ? result.streams : [];
+    const nextKeys = JSON.stringify(streams.map((stream) => [stream.path, stream.hasAudio]).sort());
+    liveStreams = streams;
+    if (nextKeys !== liveStreamKeys) {
+      liveStreamKeys = nextKeys;
+      renderDroneTiles(dashboardRole);
+      if (dashboardRole === 'admin') {
+        loadRecordingSettings();
+        loadAccessLink().catch(() => {});
+      }
+    }
+    updateLiveSummary();
+  } catch {}
 }
 
 async function loadRecordings() {
@@ -878,7 +953,7 @@ const fullscreenButton = document.querySelector('#fullscreen-button');
 const fullscreenToggle = document.querySelector('#fullscreen-all-toggle');
 
 function availableDroneCount() {
-  return dashboardRole === 'viewer' && activeViewerDrone ? 1 : droneList.length;
+  return activeDrones(dashboardRole).length;
 }
 
 function updateFullscreenButton() {

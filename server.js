@@ -698,6 +698,19 @@ async function handle(request, response) {
     });
   }
 
+  if (pathname === '/api/live-streams' && request.method === 'GET') {
+    if (!sessionToken) return sendJson(response, 401, { error: 'Sessão encerrada.' });
+    try {
+      let streams = await listActiveMediaPaths();
+      if (currentSession?.role === 'viewer') {
+        streams = streams.filter((stream) => stream.path === currentSession.dronePath);
+      }
+      return sendJson(response, 200, { streams });
+    } catch (error) {
+      return sendJson(response, 200, { streams: [], error: error.message });
+    }
+  }
+
   if (pathname === '/api/media/start' && request.method === 'POST') {
     if (currentSession?.role !== 'admin') return sendJson(response, sessionToken ? 403 : 401, { error: 'Acesso restrito ao administrador.' });
     try {
