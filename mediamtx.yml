@@ -15,11 +15,12 @@ authHTTPAddress: http://127.0.0.1:3000/api/media-auth
 authHTTPExclude:
   - action: api
 
-record: no
-recordPath: /recordings/%path/%Y-%m-%d_%H-%M-%S-%f
-recordFormat: fmp4
-recordSegmentDuration: 5m
-recordDeleteAfter: 168h
+pathDefaults:
+  record: no
+  recordPath: /recordings/%path/%Y-%m-%d_%H-%M-%S-%f
+  recordFormat: fmp4
+  recordSegmentDuration: 5m
+  recordDeleteAfter: 168h
 
 paths:
   all_others:
