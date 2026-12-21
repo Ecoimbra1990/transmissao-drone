@@ -1,12 +1,13 @@
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { createReadStream } from 'node:fs';
-import { readdir, stat, access } from 'node:fs/promises';
+import { readFile, readdir, stat, access } from 'node:fs/promises';
 import { createServer as createTcpServer, createConnection, isIP } from 'node:net';
 import { createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { extname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { pipeline } from 'node:stream/promises';
+import { createHlsTranscoder } from './hls-transcoder.js';
 
 const root = fileURLToPath(new URL('.', import.meta.url));
 const publicDir = resolve(root, 'dist');
@@ -17,6 +18,7 @@ const mediaExecutable = resolve(process.env.MEDIAMTX_EXECUTABLE || join(root, 't
 const mediaConfig = resolve(process.env.MEDIAMTX_CONFIG || join(root, 'mediamtx.yml'));
 const mediaPorts = [1935, 8888, 9997];
 const mediaControlEnabled = process.env.MEDIA_CONTROL_ENABLED === 'true';
+const hlsTranscodeEnabled = process.env.HLS_TRANSCODE === 'true';
 const sessionLifetime = 8 * 60 * 60 * 1000;
 const sessions = new Map();
 const loginAttempts = new Map();
@@ -26,6 +28,9 @@ let recordingSettingsInitialized = false;
 let recordingSettingsInitialization = null;
 let mediaProcess = null;
 let mediaStartError = '';
+let hlsTranscodeTimer = null;
+let hlsTranscodeApiError = '';
+let hlsTranscodeSyncing = false;
 const viewerUser = process.env.MTX_VIEWER_USER || '';
 const viewerPassword = process.env.MTX_VIEWER_PASSWORD || '';
 const dashboardUser = process.env.DASHBOARD_USER || '';
@@ -33,6 +38,18 @@ const dashboardPassword = process.env.DASHBOARD_PASSWORD || '';
 const rtmpToken = process.env.DJI_RTMP_TOKEN || '';
 const streamTicketSecret = process.env.STREAM_TICKET_SECRET || '';
 const hlsOrigin = process.env.MTX_HLS_ORIGIN || 'http://127.0.0.1:8888';
+const hlsTranscodeMaxStreams = Number.parseInt(process.env.HLS_TRANSCODE_MAX_STREAMS || '2', 10);
+if (!Number.isInteger(hlsTranscodeMaxStreams) || hlsTranscodeMaxStreams < 0) {
+  throw new Error('HLS_TRANSCODE_MAX_STREAMS deve ser zero (sem limite) ou um inteiro positivo.');
+}
+const hlsTranscoder = hlsTranscodeEnabled ? createHlsTranscoder({
+  executable: process.env.FFMPEG_EXECUTABLE || 'ffmpeg',
+  rtmpOrigin: process.env.MTX_RTMP_ORIGIN || 'rtmp://127.0.0.1:1935',
+  username: viewerUser,
+  password: viewerPassword,
+  outputDirectory: process.env.HLS_CACHE_DIR || join(root, 'hls-cache'),
+  maxStreams: hlsTranscodeMaxStreams,
+}) : null;
 let mediaApiUrl;
 try {
   const configuredMediaApi = new URL(process.env.MTX_API_URL || 'http://127.0.0.1:9997');
@@ -212,9 +229,11 @@ function validStreamTicket(token, dronePath) {
 }
 
 function appendStreamTicket(uri, ticket) {
-  const hashIndex = uri.indexOf('#');
-  const resource = hashIndex >= 0 ? uri.slice(0, hashIndex) : uri;
-  const fragment = hashIndex >= 0 ? uri.slice(hashIndex) : '';
+  const normalizedUri = uri.replace(/\\/g, '/');
+  if (!ticket) return normalizedUri;
+  const hashIndex = normalizedUri.indexOf('#');
+  const resource = hashIndex >= 0 ? normalizedUri.slice(0, hashIndex) : normalizedUri;
+  const fragment = hashIndex >= 0 ? normalizedUri.slice(hashIndex) : '';
   const queryIndex = resource.indexOf('?');
   const pathname = queryIndex >= 0 ? resource.slice(0, queryIndex) : resource;
   const query = new URLSearchParams(queryIndex >= 0 ? resource.slice(queryIndex + 1) : '');
@@ -474,10 +493,51 @@ async function stopMediaMtx() {
   const child = mediaProcess;
   if (!child || child.exitCode !== null) {
     mediaProcess = null;
+    await hlsTranscoder?.stopAll();
     return;
   }
   await terminateMediaProcess(child);
   if (mediaProcess === child) mediaProcess = null;
+  await hlsTranscoder?.stopAll();
+}
+
+async function listActiveMediaPaths() {
+  const paths = [];
+  let pageCount = 1;
+  for (let page = 0; page < pageCount; page += 1) {
+    const result = await mediaApiRequest(`/v3/paths/list?page=${page}&itemsPerPage=100`);
+    if (!Array.isArray(result.items) || !Number.isInteger(result.pageCount)) {
+      throw new Error('A API do MediaMTX retornou uma lista de fluxos inválida.');
+    }
+    paths.push(...result.items
+      .filter((item) => (item.online === true || item.ready === true) && validDronePath(item.name))
+      .map((item) => {
+        const tracks = item.tracks2 || item.tracks || [];
+        return {
+          path: item.name,
+          hasAudio: tracks.some((track) => /audio|aac|opus|mp3|ac3|g711|lpcm/i
+            .test(typeof track === 'string' ? track : track?.codec || '')),
+        };
+      }));
+    pageCount = result.pageCount;
+  }
+  return paths;
+}
+
+async function syncHlsTranscoders() {
+  if (!hlsTranscoder || hlsTranscodeSyncing || (mediaControlEnabled && !isMediaRunning())) return;
+  hlsTranscodeSyncing = true;
+  try {
+    await hlsTranscoder.sync(await listActiveMediaPaths());
+    hlsTranscodeApiError = '';
+  } catch (error) {
+    if (hlsTranscodeApiError !== error.message) {
+      console.error('Não foi possível verificar os fluxos para gerar variantes HLS:', error.message);
+      hlsTranscodeApiError = error.message;
+    }
+  } finally {
+    hlsTranscodeSyncing = false;
+  }
 }
 
 async function listRecordings(dir = recordingsDir) {
@@ -767,8 +827,40 @@ async function handle(request, response) {
     if (!ticketValid && !localSessionValid) {
       return sendJson(response, 401, { error: 'Ticket de transmissão inválido ou expirado.' }, streamCorsHeaders());
     }
+    if (hlsTranscoder?.isRunning(dronePath) && segments[0] !== 'original') {
+      const localPath = hlsTranscoder.assetPath(dronePath, segments);
+      if (localPath) {
+        try {
+          const details = await stat(localPath);
+          if (details.isFile()) {
+            const isPlaylist = extname(localPath) === '.m3u8';
+            const content = isPlaylist
+              ? rewriteHlsPlaylist(await readFile(localPath, 'utf8'), url.searchParams.get('ticket') || '')
+              : null;
+            response.writeHead(200, {
+              ...streamCorsHeaders(),
+              'Content-Type': isPlaylist ? 'application/vnd.apple.mpegurl' : 'video/mp2t',
+              ...(content === null ? { 'Content-Length': details.size } : {}),
+              'X-Content-Type-Options': 'nosniff',
+            });
+            if (content !== null) response.end(content);
+            else await pipeline(createReadStream(localPath), response);
+            return;
+          }
+        } catch (error) {
+          if (error.code !== 'ENOENT') {
+            if (!response.headersSent) sendJson(response, 404, { error: 'Arquivo HLS não encontrado.' }, streamCorsHeaders());
+            else response.destroy();
+            return;
+          }
+        }
+      }
+      // Arquivo transcodificado ainda não pronto ou caminho original do MediaMTX: usa proxy original.
+    }
     try {
-      const upstreamUrl = new URL(`${hlsOrigin.replace(/\/+$/, '')}/${streamPath}`);
+      const upstreamSegments = segments[0] === 'original' ? segments.slice(1) : segments;
+      if (!upstreamSegments.length) return sendJson(response, 404, { error: 'Transmissão não encontrada.' }, streamCorsHeaders());
+      const upstreamUrl = new URL(`${hlsOrigin.replace(/\/+$/, '')}/${dronePath}/${upstreamSegments.join('/')}`);
       for (const [name, value] of url.searchParams) {
         if (name !== 'ticket') upstreamUrl.searchParams.append(name, value);
       }
@@ -865,6 +957,11 @@ const server = createServer((request, response) => {
 
 server.listen(port, host, () => {
   console.log(`Vigia disponível na porta ${port}.`);
+  if (hlsTranscoder) {
+    hlsTranscodeTimer = setInterval(syncHlsTranscoders, 3000);
+    hlsTranscodeTimer.unref();
+    void syncHlsTranscoders();
+  }
 });
 
 let shuttingDown = false;
@@ -872,6 +969,8 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
   process.on(signal, async () => {
     if (shuttingDown) return;
     shuttingDown = true;
+    if (hlsTranscodeTimer) clearInterval(hlsTranscodeTimer);
+    await hlsTranscoder?.stopAll();
     await stopMediaMtx();
     server.close(() => process.exit(0));
     setTimeout(() => process.exit(1), 5000).unref();

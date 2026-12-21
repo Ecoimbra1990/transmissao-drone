@@ -2,6 +2,7 @@ node_modules/
 dist/
 .env
 recordings/
+hls-cache/
 tools/
 .run/
 npm-debug.log*

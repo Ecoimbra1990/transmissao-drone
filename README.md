@@ -49,7 +49,7 @@ O histórico já gravado na tabela `vigia_telemetry` é preservado, mas o aplica
 
 ## Iniciar no Windows sem Docker
 
-Requisitos: Node.js 22+ e PowerShell. Na primeira execução, o inicializador baixa o MediaMTX standalone do release oficial, verifica o SHA-256, compila o painel em modo local, inicia o painel local e abre o navegador. O modo local também é aplicado a convidados que entrem por um domínio configurado como `PUBLIC_BASE_URL`. O MediaMTX inicia pelo botão do painel depois de verificar as portas locais 1935, 8888 e 9997.
+Requisitos: Node.js 22+, PowerShell e FFmpeg instalado no Windows e disponível no `PATH`. Na primeira execução, o inicializador baixa o MediaMTX standalone do release oficial, verifica o SHA-256, compila o painel em modo local, inicia o painel local e abre o navegador. O modo local também é aplicado a convidados que entrem por um domínio configurado como `PUBLIC_BASE_URL`. O MediaMTX inicia pelo botão do painel depois de verificar as portas locais 1935, 8888 e 9997.
 
 1. Copie `.env.example` para `.env` e troque todos os valores `troque-...` por credenciais novas. Use o mesmo valor forte de `STREAM_TICKET_SECRET` que configurou no Supabase. A senha do painel precisa ter pelo menos 12 caracteres. `RTMP_PUBLIC_HOST` já está preenchido com o No-IP; configure `VITE_WHATSAPP_PHONE` com o número internacional, só dígitos, se quiser abrir uma conversa predeterminada.
 2. No PowerShell, na pasta do projeto, execute:
@@ -66,14 +66,14 @@ O painel local fica vinculado a `127.0.0.1:3000`; HLS e API do MediaMTX ficam em
 
 ## Iniciar com Docker
 
-Requisitos: Docker Desktop com Compose e Node.js 22+ (somente se quiser compilar/rodar o painel fora do Docker).
+Requisitos: Docker Desktop com Compose e Node.js 22+ (somente se quiser compilar/rodar o painel fora do Docker). A imagem do painel instala FFmpeg para gerar as variantes HLS.
 
 1. Copie `.env.example` para `.env` e substitua todos os valores de exemplo por segredos aleatórios. A senha do painel precisa ter pelo menos 12 caracteres.
 2. Crie a pasta `recordings`.
 3. Execute `docker compose up --build`.
 4. Abra `http://localhost:3000` e entre com `DASHBOARD_USER` e `DASHBOARD_PASSWORD`.
 
-Para compilar e executar o painel fora do Docker, rode `npm install`, `npm run build` e `npm start`. O controle de processo do botão é habilitado pelo inicializador Windows; no Docker, use `docker compose up --build`.
+Para compilar e executar o painel fora do Docker, rode `npm install`, `npm run build` e `npm start`; instale FFmpeg e configure `HLS_TRANSCODE=true` e `FFMPEG_EXECUTABLE` para habilitar as variantes. O controle de processo do botão é habilitado pelo inicializador Windows; no Docker, use `docker compose up --build`.
 
 ## Configuração RTMP no DJI Cloud Service
 
@@ -90,6 +90,10 @@ Em operação remota, o host precisa ser alcançável pelo serviço DJI e a port
 ## Multitela e compartilhamento
 
 Use **Adicionar drone** para criar um cartão e um caminho RTMP independente. A lista é armazenada no navegador local. A quantidade simultânea depende da CPU, memória e largura de banda do computador e da rede.
+
+Na multitela, **Telas simultâneas** limita quantos fluxos são reproduzidos de cada vez (na ordem da lista); a quantidade escolhida fica salva no navegador. A opção **Todas na tela cheia** faz o botão **Tela cheia** mostrar todas as transmissões configuradas de uma vez, ignorando temporariamente esse limite; sem ela, a tela cheia mantém a quantidade escolhida. A preferência também fica salva no navegador. A grade se adapta a celulares, tablets, notebooks e desktops. No modo local e no Docker, FFmpeg gera variantes HLS de até 1080p, 720p e 480p para cada transmissão ativa, sem ampliar a imagem acima da resolução de origem. O seletor de qualidade permite escolher uma variante ou deixar o player no modo automático. A transcodificação aumenta o uso de CPU; `HLS_TRANSCODE_MAX_STREAMS` limita quantos drones são transcodificados ao mesmo tempo (padrão: `2`; use `0` para remover o limite, considerando a capacidade do servidor). Os demais fluxos continuam disponíveis na qualidade original. O indicador de rede usa a estimativa de download do player ou, quando disponível, a informação de conexão fornecida pelo navegador. Alguns navegadores não expõem essas métricas, então o painel informa quando não há medição disponível.
+
+O player usa HLS nativo nos navegadores que o oferecem e hls.js com Media Source Extensions nos demais. Isso cobre navegadores atuais com suporte a uma dessas tecnologias; não é possível garantir compatibilidade com navegadores antigos, desatualizados ou que bloqueiem reprodução de mídia. A escolha manual de qualidade também pode não estar disponível no HLS nativo, por limitações da API do navegador.
 
 O botão WhatsApp abre uma conversa com o link preenchido; o operador sempre confirma o envio. Com `VITE_WHATSAPP_PHONE` vazio, dispositivos compatíveis podem abrir o compartilhamento nativo com a imagem QR; no desktop, abre o WhatsApp para escolher o destinatário. Envio automático para um número exige integração oficial WhatsApp Business API, credenciais e configuração aprovadas.
 

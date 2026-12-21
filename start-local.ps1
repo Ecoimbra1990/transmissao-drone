@@ -89,6 +89,26 @@ $env:MEDIAMTX_EXECUTABLE = $mediaExe
 $env:MEDIAMTX_CONFIG = Join-Path $root 'mediamtx.yml'
 $env:MTX_HLSADDRESS = '127.0.0.1:8888'
 $env:MTX_APIADDRESS = '127.0.0.1:9997'
+$ffmpegName = $env:FFMPEG_EXECUTABLE
+if (!$ffmpegName) { $ffmpegName = 'ffmpeg' }
+$ffmpegCommand = Get-Command $ffmpegName -ErrorAction SilentlyContinue
+$ffmpegPath = if ($ffmpegCommand) { $ffmpegCommand.Source }
+if (!$ffmpegPath -and !$env:FFMPEG_EXECUTABLE) {
+  $wingetPackageRoot = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages'
+  $wingetPackage = Get-ChildItem -LiteralPath $wingetPackageRoot -Directory -Filter 'Gyan.FFmpeg.Shared*' -ErrorAction SilentlyContinue |
+    Sort-Object LastWriteTime -Descending |
+    Select-Object -First 1
+  if ($wingetPackage) {
+    $ffmpegPath = (Get-ChildItem -LiteralPath $wingetPackage.FullName -File -Filter 'ffmpeg.exe' -Recurse |
+      Select-Object -First 1).FullName
+  }
+}
+if (!$ffmpegPath) {
+  throw 'Instale o FFmpeg para Windows e adicione ffmpeg.exe ao PATH antes de iniciar as variantes HLS.'
+}
+$env:FFMPEG_EXECUTABLE = $ffmpegPath
+$env:HLS_TRANSCODE = 'true'
+$env:HLS_CACHE_DIR = Join-Path $root 'hls-cache'
 
 foreach ($portToCheck in @($port)) {
   if (!(Test-PortAvailable -Port $portToCheck)) {

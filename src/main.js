@@ -14,10 +14,16 @@ import './style.css';
 const app = document.querySelector('#app');
 const viewerSessionKey = 'vigia-viewer-session';
 const dronesStorageKey = 'vigia-drone-list';
+const screenCountStorageKey = 'vigia-screen-count';
+const fullscreenAllStorageKey = 'vigia-fullscreen-all';
 const defaultDrones = [{ path: 'mavic3t', name: 'DJI Mavic 3T' }];
 let droneList = loadDrones();
 let activeViewerDrone = null;
+let dashboardRole = null;
 const hlsPlayers = new Map();
+let screenCount = loadScreenCount();
+let fullscreenAll = loadFullscreenAll();
+let fullscreenAllActive = false;
 let mediaTimer;
 let recordingTimer;
 let clockTimer;
@@ -141,9 +147,18 @@ app.innerHTML = `
       <section class="panel multitela-panel">
         <div class="panel-heading">
           <div><span class="eyebrow">MONITORAMENTO</span><h2>Multitela de drones</h2></div>
-          <button class="button button-secondary hidden" id="add-drone-button" type="button">Adicionar drone</button>
+          <div class="multitela-controls">
+            <label for="screen-count-select">Telas simultâneas</label>
+            <select id="screen-count-select" aria-label="Quantidade de telas simultâneas"></select>
+            <label class="fullscreen-all-option" for="fullscreen-all-toggle">
+              <input type="checkbox" id="fullscreen-all-toggle" /> Todas na tela cheia
+            </label>
+            <button class="button button-secondary" id="fullscreen-button" type="button">Tela cheia</button>
+            <button class="button button-secondary hidden" id="add-drone-button" type="button">Adicionar drone</button>
+          </div>
         </div>
         <div class="drone-grid" id="drone-grid"></div>
+        <p class="split-summary" id="split-summary" aria-live="polite"></p>
         <p class="remote-media-notice hidden" id="remote-media-notice">O MediaMTX é iniciado no notebook; esta página recebe o vídeo pelo gateway HTTPS.</p>
       </section>
 
@@ -243,6 +258,31 @@ function loadDrones() {
   return defaultDrones.map((drone) => ({ ...drone }));
 }
 
+function loadScreenCount() {
+  try {
+    const stored = Number.parseInt(localStorage.getItem(screenCountStorageKey) || '1', 10);
+    return Number.isInteger(stored) && stored > 0 ? Math.min(stored, 9) : 1;
+  } catch {
+    return 1;
+  }
+}
+
+function loadFullscreenAll() {
+  try {
+    return localStorage.getItem(fullscreenAllStorageKey) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function saveFullscreenAll() {
+  try {
+    localStorage.setItem(fullscreenAllStorageKey, String(fullscreenAll));
+  } catch {
+    return;
+  }
+}
+
 function saveDrones() {
   try {
     localStorage.setItem(dronesStorageKey, JSON.stringify(droneList));
@@ -278,11 +318,36 @@ function currentShareDrone() {
 }
 
 function renderDroneTiles(role) {
-  const visibleDrones = role === 'viewer' && activeViewerDrone ? [activeViewerDrone] : droneList;
+  const availableDrones = role === 'viewer' && activeViewerDrone ? [activeViewerDrone] : droneList;
+  const screenSelect = document.querySelector('#screen-count-select');
+  const fullscreenToggle = document.querySelector('#fullscreen-all-toggle');
+  const screenCountLimit = Math.min(availableDrones.length, 9);
+  screenSelect.innerHTML = Array.from({ length: screenCountLimit }, (_, index) => {
+    const count = index + 1;
+    return `<option value="${count}">${count} ${count === 1 ? 'tela' : 'telas'}</option>`;
+  }).join('');
+  screenCount = Math.min(screenCount, screenCountLimit);
+  screenSelect.value = String(screenCount);
+  screenSelect.disabled = availableDrones.length < 2 || (fullscreenAllActive && fullscreenAll);
+  fullscreenToggle.checked = fullscreenAll;
+  fullscreenToggle.disabled = availableDrones.length < 2;
+  fullscreenToggle.closest('.fullscreen-all-option').classList.toggle('hidden', availableDrones.length < 2);
+  const visibleDrones = fullscreenAllActive && fullscreenAll
+    ? availableDrones
+    : availableDrones.slice(0, screenCount);
   const grid = document.querySelector('#drone-grid');
   document.querySelector('#drone-count').textContent = String(visibleDrones.length);
   document.querySelector('#add-drone-button').classList.toggle('hidden', role !== 'admin');
   document.querySelector('#remote-media-notice').classList.toggle('hidden', localPanel);
+  grid.style.setProperty('--split-columns', String(Math.ceil(Math.sqrt(visibleDrones.length)) || 1));
+  const summary = document.querySelector('#split-summary');
+  if (fullscreenAllActive && fullscreenAll) {
+    summary.textContent = `Tela cheia com todas as ${visibleDrones.length} transmissões.`;
+  } else if (availableDrones.length > visibleDrones.length) {
+    summary.textContent = `Exibindo ${visibleDrones.length} de ${availableDrones.length} transmissões, na ordem da lista.`;
+  } else {
+    summary.textContent = `${visibleDrones.length} ${visibleDrones.length === 1 ? 'transmissão disponível' : 'transmissões disponíveis'} na multitela.`;
+  }
 
   grid.innerHTML = visibleDrones.map((drone) => `
     <article class="drone-tile" data-drone-path="${escapeHtml(drone.path)}">
@@ -305,6 +370,14 @@ function renderDroneTiles(role) {
             : 'Inicie o MediaMTX e publique o RTMP para este caminho.'}</span>
         </div>
         <span class="video-live-tag"><i></i> AO VIVO</span>
+      </div>
+      <div class="video-settings">
+        <label>Qualidade
+          <select data-video-quality="${escapeHtml(drone.path)}" aria-label="Qualidade do vídeo de ${escapeHtml(drone.name)}" disabled>
+            <option value="-1">Automática</option>
+          </select>
+        </label>
+        <span class="network-status" data-network-status aria-live="polite">Avaliando rede...</span>
       </div>
       ${role === 'admin' ? `
         <div class="drone-tile-actions">
@@ -357,6 +430,7 @@ function showDashboard(role, session = {}) {
   activeViewerDrone = role === 'viewer'
     ? { path: session.dronePath || 'mavic3t', name: session.droneName || 'DJI Mavic 3T' }
     : null;
+  dashboardRole = role;
   loginScreen.classList.add('hidden');
   dashboard.classList.remove('hidden');
   dashboard.classList.toggle('viewer-mode', role === 'viewer');
@@ -477,6 +551,52 @@ function startDroneVideo(drone) {
   const feedState = tile.querySelector('[data-feed-state]');
   const liveTag = tile.querySelector('.video-live-tag');
   const placeholderMessage = placeholder.querySelector('span');
+  const qualitySelect = tile.querySelector('[data-video-quality]');
+  const networkStatus = tile.querySelector('[data-network-status]');
+  const updateNetworkStatus = () => {
+    const estimate = player.hls?.bandwidthEstimate;
+    if (Number.isFinite(estimate) && estimate > 0) {
+      const megabits = estimate / 1_000_000;
+      const rating = megabits >= 4 ? 'Boa' : megabits >= 1.5 ? 'Moderada' : 'Limitada';
+      networkStatus.textContent = `Rede ${rating} · ${megabits.toFixed(1)} Mbps`;
+      networkStatus.dataset.quality = rating.toLowerCase();
+      return;
+    }
+    const connection = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+    if (connection?.effectiveType || Number.isFinite(connection?.downlink)) {
+      const type = connection.effectiveType;
+      const rating = Number.isFinite(connection.downlink)
+        ? (connection.downlink >= 4 ? 'Boa' : connection.downlink >= 1.5 ? 'Moderada' : 'Limitada')
+        : (type === '4g' ? 'Boa' : type === '3g' ? 'Moderada' : 'Limitada');
+      const speed = Number.isFinite(connection.downlink) ? ` · ${connection.downlink.toFixed(1)} Mbps` : '';
+      networkStatus.textContent = `Rede ${rating}${speed}`;
+      networkStatus.dataset.quality = rating.toLowerCase();
+      return;
+    }
+    networkStatus.textContent = navigator.onLine ? 'Rede conectada · sem medição' : 'Sem conexão de rede';
+    networkStatus.dataset.quality = navigator.onLine ? 'unknown' : 'poor';
+  };
+  const populateQualities = (hls) => {
+    const levels = hls.levels
+      .map((level, index) => ({ index, height: level.height, bitrate: level.bitrate }))
+      .filter((level) => level.height > 0)
+      .sort((first, second) => second.height - first.height || second.bitrate - first.bitrate);
+    qualitySelect.innerHTML = '<option value="-1">Automática</option>';
+    for (const level of levels) {
+      const option = document.createElement('option');
+      option.value = String(level.index);
+      option.textContent = `${level.height}p${level.bitrate ? ` · ${Math.round(level.bitrate / 1000)} kbps` : ''}`;
+      qualitySelect.append(option);
+    }
+    qualitySelect.disabled = levels.length < 2;
+    if (levels.length < 2) {
+      qualitySelect.options[0].textContent = 'Automática · qualidade única';
+    }
+  };
+  qualitySelect.addEventListener('change', () => {
+    if (player.hls) player.hls.currentLevel = Number.parseInt(qualitySelect.value, 10);
+  });
+  updateNetworkStatus();
   const markLive = () => {
     clearTimeout(player.bufferingTimer);
     placeholder.classList.add('hidden');
@@ -525,8 +645,11 @@ function startDroneVideo(drone) {
     });
   };
   video.addEventListener('playing', markLive);
+  video.addEventListener('playing', updateNetworkStatus);
   video.addEventListener('waiting', () => {
     if (!video.paused && video.readyState < HTMLMediaElement.HAVE_FUTURE_DATA) {
+      networkStatus.textContent = 'Rede oscilando · reconectando';
+      networkStatus.dataset.quality = 'poor';
       scheduleWaiting('Reconectando ao fluxo de vídeo...');
     }
   });
@@ -548,8 +671,11 @@ function startDroneVideo(drone) {
     player.hls = hls;
     hls.attachMedia(video);
     hls.on(Hls.Events.MANIFEST_PARSED, () => {
+      populateQualities(hls);
       requestPlayback();
     });
+    hls.on(Hls.Events.FRAG_LOADED, updateNetworkStatus);
+    hls.on(Hls.Events.LEVELS_UPDATED, () => populateQualities(hls));
     hls.on(Hls.Events.ERROR, (_event, data) => {
       if (data.fatal) {
         scheduleWaiting('Aguardando sinal; tentando reconectar...');
@@ -560,12 +686,15 @@ function startDroneVideo(drone) {
     if (supabaseEnabled) refreshCloudPlayer(drone, player, tile, placeholder);
     else hls.loadSource(streamUrl);
   } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+    qualitySelect.options[0].textContent = 'Automática · navegador';
+    updateNetworkStatus();
     if (supabaseEnabled) refreshCloudPlayer(drone, player, tile, placeholder);
     else {
       video.src = streamUrl;
       video.load();
     }
   } else {
+    qualitySelect.options[0].textContent = 'Indisponível neste navegador';
     showWaiting('Este navegador não oferece suporte à reprodução HLS.');
   }
 }
@@ -731,6 +860,77 @@ document.querySelector('#generate-link-button').addEventListener('click', async 
 });
 
 document.querySelector('#share-drone-select').addEventListener('change', loadAccessLink);
+
+document.querySelector('#screen-count-select').addEventListener('change', (event) => {
+  const selectedCount = Number.parseInt(event.target.value, 10);
+  if (!Number.isInteger(selectedCount) || selectedCount < 1) return;
+  screenCount = selectedCount;
+  try {
+    localStorage.setItem(screenCountStorageKey, String(screenCount));
+  } catch {
+    document.querySelector('#split-summary').textContent = 'A quantidade escolhida será mantida apenas nesta sessão.';
+  }
+  renderDroneTiles(dashboardRole);
+});
+
+const gridElement = document.querySelector('#drone-grid');
+const fullscreenButton = document.querySelector('#fullscreen-button');
+const fullscreenToggle = document.querySelector('#fullscreen-all-toggle');
+
+function availableDroneCount() {
+  return dashboardRole === 'viewer' && activeViewerDrone ? 1 : droneList.length;
+}
+
+function updateFullscreenButton() {
+  fullscreenButton.textContent = document.fullscreenElement === gridElement
+    ? 'Sair da tela cheia'
+    : 'Tela cheia';
+}
+
+async function toggleGridFullscreen() {
+  if (document.fullscreenElement) {
+    try {
+      await document.exitFullscreen();
+    } catch {
+      document.querySelector('#split-summary').textContent = 'Não foi possível sair da tela cheia neste navegador.';
+    }
+    return;
+  }
+  if (typeof gridElement.requestFullscreen !== 'function') {
+    document.querySelector('#split-summary').textContent = 'Este navegador não oferece tela cheia.';
+    return;
+  }
+  fullscreenAllActive = fullscreenAll && availableDroneCount() > 1;
+  if (fullscreenAllActive) renderDroneTiles(dashboardRole);
+  try {
+    await gridElement.requestFullscreen();
+  } catch {
+    fullscreenAllActive = false;
+    renderDroneTiles(dashboardRole);
+    document.querySelector('#split-summary').textContent = 'Não foi possível abrir a tela cheia neste navegador.';
+  }
+}
+
+fullscreenButton.addEventListener('click', () => {
+  void toggleGridFullscreen();
+});
+
+fullscreenToggle.addEventListener('change', () => {
+  fullscreenAll = fullscreenToggle.checked;
+  saveFullscreenAll();
+  if (document.fullscreenElement === gridElement) {
+    fullscreenAllActive = fullscreenAll && availableDroneCount() > 1;
+    renderDroneTiles(dashboardRole);
+  }
+});
+
+document.addEventListener('fullscreenchange', () => {
+  if (document.fullscreenElement !== gridElement && fullscreenAllActive) {
+    fullscreenAllActive = false;
+    renderDroneTiles(dashboardRole);
+  }
+  updateFullscreenButton();
+});
 
 document.querySelector('#revoke-link-button').addEventListener('click', async () => {
   const feedback = document.querySelector('#share-feedback');
