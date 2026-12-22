@@ -164,6 +164,19 @@ function revokeViewerSessions(dronePath) {
   }
 }
 
+function viewerStats() {
+  const now = Date.now();
+  const byDrone = {};
+  let total = 0;
+  for (const session of sessions.values()) {
+    if (session.role !== 'viewer' || session.expiresAt <= now) continue;
+    total += 1;
+    const key = session.dronePath || 'unknown';
+    byDrone[key] = (byDrone[key] || 0) + 1;
+  }
+  return { total, byDrone };
+}
+
 function clearLoginAttempts(ip) {
   const attempt = loginAttempts.get(ip) || { count: 0, resetAt: Date.now() + 15 * 60_000 };
   if (attempt.resetAt <= Date.now()) {
@@ -727,6 +740,11 @@ async function handle(request, response) {
     return sendJson(response, 200, { running: false });
   }
 
+  if (pathname === '/api/viewer-stats' && request.method === 'GET') {
+    if (currentSession?.role !== 'admin') return sendJson(response, sessionToken ? 403 : 401, { error: 'Acesso restrito ao administrador.' });
+    return sendJson(response, 200, viewerStats());
+  }
+
   if (pathname === '/api/stream-config' && request.method === 'GET') {
     if (currentSession?.role !== 'admin') return sendJson(response, sessionToken ? 403 : 401, { error: 'Acesso restrito ao administrador.' });
     return sendJson(response, 200, {
@@ -872,13 +890,19 @@ async function handle(request, response) {
     }
     try {
       const upstreamSegments = segments[0] === 'original' ? segments.slice(1) : segments;
-      if (!upstreamSegments.length) return sendJson(response, 404, { error: 'Transmissão não encontrada.' }, streamCorsHeaders());
+      if (!upstreamSegments.length) return sendJson(response, 404, { error: 'Transmiss�o n�o encontrada.' }, streamCorsHeaders());
       const upstreamUrl = new URL(`${hlsOrigin.replace(/\/+$/, '')}/${dronePath}/${upstreamSegments.join('/')}`);
       for (const [name, value] of url.searchParams) {
-        if (name !== 'ticket') upstreamUrl.searchParams.append(name, value);
+        if (name === 'ticket' || name.toLowerCase().startsWith('_hls_')) continue;
+        upstreamUrl.searchParams.append(name, value);
       }
+      const controller = new AbortController();
+      const abort = () => controller.abort();
+      request.once('aborted', abort);
+      response.once('close', abort);
       const upstream = await fetch(upstreamUrl, {
         headers: { Authorization: `Basic ${Buffer.from(`${viewerUser}:${viewerPassword}`).toString('base64')}` },
+        signal: controller.signal,
       });
       const contentType = upstream.headers.get('content-type') || 'application/octet-stream';
       if (upstream.ok && contentType.includes('mpegurl')) {
@@ -898,8 +922,9 @@ async function handle(request, response) {
         if (upstream.body) await pipeline(upstream.body, response);
         else response.end();
       }
-    } catch {
-      if (!response.headersSent) sendJson(response, 502, { error: 'Servidor de vídeo indisponível.' });
+    } catch (error) {
+      if (request.aborted || response.destroyed || error?.name === 'AbortError') return;
+      if (!response.headersSent) sendJson(response, 502, { error: 'Servidor de v�deo indispon�vel.' }, streamCorsHeaders());
       else response.destroy();
     }
     return;
@@ -951,7 +976,7 @@ async function handle(request, response) {
       'Cache-Control': extname(fullPath) === '.html' ? 'no-cache' : 'public, max-age=3600',
       'X-Content-Type-Options': 'nosniff',
       'Referrer-Policy': 'strict-origin-when-cross-origin',
-      'Content-Security-Policy': "default-src 'self'; script-src 'self' https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self'; media-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'",
+      'Content-Security-Policy': "default-src 'self'; script-src 'self' https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; media-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'",
     });
     if (request.method === 'HEAD') return response.end();
     await pipeline(createReadStream(fullPath), response);

@@ -31,11 +31,18 @@ let mediaTimer;
 let recordingTimer;
 let clockTimer;
 let authTimer;
+let viewerStatsTimer;
+let viewerTotal = 0;
+const supportsNativeHls = (() => {
+  const video = document.createElement('video');
+  return Boolean(video.canPlayType('application/vnd.apple.mpegurl') || video.canPlayType('audio/mpegurl'));
+})();
 
 app.innerHTML = `
   <main class="viewer-entry hidden" id="viewer-entry" aria-live="polite">
     <section class="viewer-entry-card">
       <span class="live-dot"></span>
+      <div class="brand brand-entry"><span class="brand-mark">CV</span><span>COPPM VIGIA<span class="brand-dot">.</span></span></div>
       <h1 id="viewer-entry-title">Abrindo transmissão</h1>
       <p id="viewer-entry-message">Validando o acesso...</p>
     </section>
@@ -43,10 +50,11 @@ app.innerHTML = `
 
   <main class="login-screen" id="login-screen">
     <section class="login-card">
-      <a class="brand brand-login" href="#" aria-label="Vigia">
-        <span class="brand-mark">V</span><span>VIGIA<span class="brand-dot">.</span></span>
+      <a class="brand brand-login" href="#" aria-label="COPPM VIGIA">
+        <span class="brand-mark">CV</span><span>COPPM VIGIA<span class="brand-dot">.</span></span>
       </a>
-      <p class="eyebrow">CENTRO DE OPERAÇÕES</p>
+      <p class="eyebrow">CENTRO DE INTELIGÊNCIA - COPPM</p>
+      <p class="sub-identity">Comando de Operações Policiais Militares</p>
       <h1>Acesso da unidade</h1>
       <p class="muted">Entre como administrador. Convidados acessam diretamente pelo QR code da transmissão.</p>
       <p class="form-error" id="share-error" role="alert"></p>
@@ -66,43 +74,45 @@ app.innerHTML = `
         <h2>Visão aérea.<br />Decisão em tempo real.</h2>
         <p>Transmissões ao vivo de múltiplos drones em um único painel.</p>
       </div>
-      <span class="aside-coordinate">MULTITELA&nbsp; / &nbsp;RTMP</span>
+      <span class="aside-coordinate">CENTRO DE INTELIGÊNCIA&nbsp; / &nbsp;COPPM</span>
     </aside>
   </main>
 
   <div class="dashboard hidden" id="dashboard">
     <aside class="sidebar">
-      <a class="brand" href="#" aria-label="Vigia">
-        <span class="brand-mark">V</span><span>VIGIA<span class="brand-dot">.</span></span>
+      <a class="brand" href="#" aria-label="COPPM VIGIA">
+        <span class="brand-mark">CV</span><span>COPPM VIGIA<span class="brand-dot">.</span></span>
       </a>
-      <div class="unit-label">UNIDADE OPERACIONAL</div>
-      <div class="unit-card"><span class="unit-icon">⌖</span><div><strong>Comando da unidade</strong><small>Operador autorizado</small></div></div>
+      <div class="unit-label">CENTRO DE INTELIGÊNCIA - COPPM</div>
+      <div class="unit-card"><span class="unit-icon">◆</span><div><strong>Comando de Operações Policiais Militares</strong><small>Operador autorizado</small></div></div>
       <nav class="navigation" aria-label="Navegação principal">
-        <a class="nav-link active" href="#visao"><span>◫</span> Visão geral</a>
-        <a class="nav-link" href="#gravacoes"><span>▣</span> Gravações <span class="nav-count" id="recording-count">0</span></a>
+        <a class="nav-link active" href="#visao"><span>▣</span> Visão geral</a>
+        <a class="nav-link" href="#gravacoes"><span>▤</span> Gravações <span class="nav-count" id="recording-count">0</span></a>
+        <a class="nav-link" href="#usuarios"><span>♙</span> Usuários</a>
       </nav>
       <div class="sidebar-bottom">
         <div class="drone-card"><div class="drone-top"><span class="live-dot" id="connection-dot"></span><span id="connection-label">AGUARDANDO SINAL</span></div>
           <strong>Operação multitela</strong><small>Transmissões RTMP</small></div>
-        <button class="logout-button" id="logout-button"><span>↪</span> Encerrar sessão</button>
+        <button class="logout-button" id="logout-button"><span>←</span> Encerrar sessão</button>
       </div>
     </aside>
 
     <main class="main-content" id="visao">
       <header class="viewer-toolbar hidden" id="viewer-toolbar">
-        <a class="brand" href="#" aria-label="Vigia"><span class="brand-mark">V</span><span>VIGIA<span class="brand-dot">.</span></span></a>
-        <span class="viewer-access-label">CONVIDADO · SOMENTE AO VIVO</span>
+        <a class="brand" href="#" aria-label="COPPM VIGIA"><span class="brand-mark">CV</span><span>COPPM VIGIA<span class="brand-dot">.</span></span></a>
+        <span class="viewer-access-label">CONVIDADO → SOMENTE AO VIVO</span>
         <button class="logout-button" id="viewer-logout-button">Encerrar sessão</button>
       </header>
       <header class="topbar">
-        <div><p class="eyebrow">MONITORAMENTO DE MISSÃO</p><h1>Painel de operações</h1></div>
+        <div><p class="eyebrow">CENTRO DE INTELIGÊNCIA - COPPM</p><h1>Painel de operações</h1></div>
         <div class="topbar-meta"><span class="secure-label"><span>◆</span> SESSÃO SEGURA</span><span class="current-time" id="current-time"></span></div>
       </header>
 
       <section class="status-strip">
-        <div class="status-item"><span class="status-icon">◉</span><div><small>TRANSMISSÕES ATIVAS</small><strong id="drone-count">0</strong></div></div>
-        <div class="status-item"><span class="status-icon">↗</span><div><small>PROTOCOLO</small><strong>RTMP / HLS</strong></div></div>
-        <div class="status-item"><span class="status-icon">⌖</span><div><small>VISUALIZAÇÃO</small><strong>Multitela</strong></div></div>
+        <div class="status-item"><span class="status-icon">▣</span><div><small>TRANSMISSÕES ATIVAS</small><strong id="drone-count">0</strong></div></div>
+        <div class="status-item"><span class="status-icon">♙</span><div><small>ESPECTADORES ASSISTINDO</small><strong id="viewer-count">0</strong></div></div>
+        <div class="status-item"><span class="status-icon">▤</span><div><small>PROTOCOLO</small><strong>RTMP / HLS</strong></div></div>
+        <div class="status-item"><span class="status-icon">◫</span><div><small>VISUALIZAÇÃO</small><strong>Multitela</strong></div></div>
         <div class="status-live"><span class="live-dot" id="live-dot"></span><span id="live-label">AGUARDANDO TRANSMISSÃO</span></div>
       </section>
 
@@ -169,7 +179,37 @@ app.innerHTML = `
         <div class="panel-heading recordings-heading"><div><span class="eyebrow">ARQUIVO DA MISSÃO</span><h2>Gravações recentes</h2></div><span class="recording-note"><span class="record-icon">●</span> Sob controle do administrador</span></div>
         <div class="recordings-list" id="recordings-list"><div class="empty-recordings">As gravações serão listadas aqui quando houver transmissões.</div></div>
       </section>
-      <footer class="page-footer"><span>VIGIA <span class="brand-dot">.</span> &nbsp;PAINEL DE OPERAÇÕES</span><span>Cada transmissão é independente.</span></footer>
+
+      <section class="panel users-panel hidden" id="usuarios">
+        <div class="panel-heading"><div><span class="eyebrow">GESTÃO DE ACESSO</span><h2>Usuários do painel</h2></div></div>
+        <div class="users-layout">
+          <div class="users-column">
+            <h3>Alterar minha senha</h3>
+            <form id="change-password-form" class="users-form">
+              <label for="new-password">Nova senha (mínimo de 12 caracteres)</label>
+              <input id="new-password" type="password" autocomplete="new-password" minlength="12" required />
+              <label for="confirm-password">Confirmar nova senha</label>
+              <input id="confirm-password" type="password" autocomplete="new-password" minlength="12" required />
+              <button class="button button-primary" type="submit">Atualizar senha</button>
+              <p class="users-feedback" id="password-feedback" role="status"></p>
+            </form>
+            <p class="users-note" id="local-users-note">No painel local, as credenciais são definidas no arquivo .env (DASHBOARD_USER e DASHBOARD_PASSWORD).</p>
+          </div>
+          <div class="users-column" id="users-management-column">
+            <h3>Administradores cadastrados</h3>
+            <form id="create-user-form" class="users-form">
+              <label for="create-user-email">E-mail do novo administrador</label>
+              <input id="create-user-email" type="email" autocomplete="email" required />
+              <label for="create-user-password">Senha inicial (mínimo de 12 caracteres)</label>
+              <input id="create-user-password" type="password" autocomplete="new-password" minlength="12" required />
+              <button class="button button-primary" type="submit">Adicionar usuário</button>
+              <p class="users-feedback" id="create-user-feedback" role="status"></p>
+            </form>
+            <div class="users-list" id="users-list"></div>
+          </div>
+        </div>
+      </section>
+      <footer class="page-footer"><span>COPPM VIGIA <span class="brand-dot">.</span> &nbsp;CENTRO DE INTELIGÊNCIA - COPPM</span><span>Comando de Operações Policiais Militares</span></footer>
     </main>
   </div>
 `;
@@ -308,8 +348,9 @@ async function saveDrone(drone) {
 }
 
 async function loadCloudDrones() {
-  const { streams } = await request('/api/streams');
+  const { streams, viewerTotal: total, viewerByDrone } = await request('/api/streams');
   droneList = streams;
+  applyViewerCounts(total || 0, viewerByDrone || {});
   renderDroneTiles('admin');
   await loadAccessLink();
 }
@@ -380,10 +421,13 @@ function renderDroneTiles(role) {
             : `<h3>${escapeHtml(drone.name)}</h3>`}
           <code>/${escapeHtml(drone.path)}</code>
         </div>
-        <span class="drone-feed-state" data-feed-state>Aguardando sinal</span>
+        <div class="drone-heading-meta">
+          <span class="drone-viewer-count" data-viewer-count title="Espectadores assistindo">♙ 0</span>
+          <span class="drone-feed-state" data-feed-state>Aguardando sinal</span>
+        </div>
       </div>
       <div class="video-frame drone-video-frame">
-        <video class="drone-video" controls autoplay muted playsinline preload="auto"></video>
+        <video class="drone-video" controls autoplay muted playsinline webkit-playsinline preload="metadata" x-webkit-airplay="allow"></video>
         <div class="video-placeholder">
           <div class="signal-icon">?</div><strong>Conectando...</strong>
           <span>Transmissão detectada. Iniciando o player automaticamente.</span>
@@ -470,15 +514,21 @@ function showDashboard(role, session = {}) {
   if (mediaTimer) clearInterval(mediaTimer);
   if (liveStreamTimer) clearInterval(liveStreamTimer);
   if (authTimer) clearInterval(authTimer);
+  if (viewerStatsTimer) clearInterval(viewerStatsTimer);
   renderDroneTiles(role);
   if (role === 'admin') {
     if (!supabaseEnabled) loadRecordingSettings();
     loadRecordings();
     recordingTimer = setInterval(loadRecordings, 30_000);
+    document.querySelector('#local-users-note').classList.toggle('hidden', supabaseEnabled);
+    document.querySelector('#users-management-column').classList.toggle('hidden', !supabaseEnabled);
     if (supabaseEnabled) {
       loadCloudDrones().catch((error) => {
         document.querySelector('#share-feedback').textContent = error.message;
       });
+      loadUsers();
+      viewerStatsTimer = setInterval(loadViewerStats, 10_000);
+      loadViewerStats();
     } else {
       loadAccessLink();
     }
@@ -487,6 +537,10 @@ function showDashboard(role, session = {}) {
       loadLiveStreams();
       mediaTimer = setInterval(loadMediaStatus, 5000);
       liveStreamTimer = setInterval(loadLiveStreams, 2000);
+      if (!supabaseEnabled) {
+        viewerStatsTimer = setInterval(loadViewerStats, 10_000);
+        loadViewerStats();
+      }
     }
   }
   if (role === 'viewer') {
@@ -507,6 +561,7 @@ function showLogin() {
   if (clockTimer) clearInterval(clockTimer);
   if (liveStreamTimer) clearInterval(liveStreamTimer);
   if (authTimer) clearInterval(authTimer);
+  if (viewerStatsTimer) clearInterval(viewerStatsTimer);
   stopVideoPlayers();
   liveStreams = [];
   liveStreamKeys = '';
@@ -707,19 +762,28 @@ function startDroneVideo(drone) {
     scheduleWaiting('Transmissão interrompida; tentando reconectar...');
     scheduleRetry();
   });
-  if (Hls.isSupported()) {
+  if (supportsNativeHls && /iPad|iPhone|iPod|Macintosh/i.test(navigator.platform || navigator.userAgent)) {
+    qualitySelect.options[0].textContent = 'Automática — navegador';
+    updateNetworkStatus();
+    video.setAttribute('playsinline', '');
+    if (supabaseEnabled) refreshCloudPlayer(drone, player, tile, placeholder);
+    else {
+      video.src = streamUrl;
+      video.load();
+    }
+  } else if (Hls.isSupported()) {
     const hls = new Hls({
-      lowLatencyMode: true,
-      liveSyncDurationCount: 1,
-      liveMaxLatencyDurationCount: 4,
+      lowLatencyMode: false,
+      liveSyncDurationCount: 2,
+      liveMaxLatencyDurationCount: 8,
       liveDurationInfinity: true,
-      backBufferLength: 15,
-      maxBufferLength: 10,
-      maxLiveSyncPlaybackRate: 1.5,
+      backBufferLength: 30,
+      maxBufferLength: 20,
+      maxLiveSyncPlaybackRate: 1.0,
       manifestLoadingMaxRetry: 20,
-      manifestLoadingRetryDelay: 500,
-      levelLoadingRetryDelay: 500,
-      fragLoadingRetryDelay: 500,
+      manifestLoadingRetryDelay: 1000,
+      levelLoadingRetryDelay: 1000,
+      fragLoadingRetryDelay: 1000,
     });
     player.hls = hls;
     hls.attachMedia(video);
@@ -741,7 +805,7 @@ function startDroneVideo(drone) {
     });
     if (supabaseEnabled) refreshCloudPlayer(drone, player, tile, placeholder);
     else hls.loadSource(streamUrl);
-  } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+  } else if (supportsNativeHls) {
     qualitySelect.options[0].textContent = 'Automática · navegador';
     updateNetworkStatus();
     if (supabaseEnabled) refreshCloudPlayer(drone, player, tile, placeholder);
@@ -752,6 +816,18 @@ function startDroneVideo(drone) {
   } else {
     qualitySelect.options[0].textContent = 'Indisponível neste navegador';
     showWaiting('Este navegador não oferece suporte à reprodução HLS.');
+  }
+}
+
+function applyViewerCounts(total, byDrone) {
+  viewerTotal = Number.isFinite(total) ? total : 0;
+  const viewerCountEl = document.querySelector('#viewer-count');
+  if (viewerCountEl) viewerCountEl.textContent = String(viewerTotal);
+  for (const badge of document.querySelectorAll('.drone-tile [data-viewer-count]')) {
+    const tile = badge.closest('.drone-tile');
+    const path = tile?.dataset.dronePath;
+    const count = byDrone && typeof byDrone[path] === 'number' ? byDrone[path] : 0;
+    badge.textContent = `♙ ${count}`;
   }
 }
 
@@ -806,6 +882,37 @@ async function loadLiveStreams() {
     }
     updateLiveSummary();
   } catch {}
+}
+
+async function loadViewerStats() {
+  if (dashboardRole !== 'admin') return;
+  try {
+    const stats = await request('/api/viewer-stats');
+    applyViewerCounts(stats.total, stats.byDrone);
+  } catch {}
+}
+
+function renderUsersList(users) {
+  const list = document.querySelector('#users-list');
+  if (!users.length) {
+    list.innerHTML = '<div class="empty-recordings">Nenhum administrador cadastrado.</div>';
+    return;
+  }
+  list.innerHTML = users.map((user) => `
+    <div class="user-row">
+      <div class="user-details"><strong>${escapeHtml(user.email || user.id)}</strong><small>${user.isSelf ? 'Sessão atual' : 'Administrador'}</small></div>
+      ${user.isSelf ? '' : `<button class="button button-secondary" data-delete-user="${escapeHtml(user.id)}" type="button">Excluir</button>`}
+    </div>`).join('');
+}
+
+async function loadUsers() {
+  if (!supabaseEnabled || dashboardRole !== 'admin') return;
+  try {
+    const { users } = await request('/api/admin-users');
+    renderUsersList(users);
+  } catch (error) {
+    document.querySelector('#create-user-feedback').textContent = error.message;
+  }
 }
 
 async function loadRecordings() {
@@ -956,13 +1063,22 @@ function availableDroneCount() {
   return activeDrones(dashboardRole).length;
 }
 
+function isGridFullscreen() {
+  return Boolean(document.fullscreenElement === gridElement || gridElement.classList.contains('grid-fullscreen-fallback'));
+}
+
 function updateFullscreenButton() {
-  fullscreenButton.textContent = document.fullscreenElement === gridElement
-    ? 'Sair da tela cheia'
-    : 'Tela cheia';
+  fullscreenButton.textContent = isGridFullscreen() ? 'Sair da tela cheia' : 'Tela cheia';
 }
 
 async function toggleGridFullscreen() {
+  if (gridElement.classList.contains('grid-fullscreen-fallback')) {
+    gridElement.classList.remove('grid-fullscreen-fallback');
+    fullscreenAllActive = false;
+    renderDroneTiles(dashboardRole);
+    updateFullscreenButton();
+    return;
+  }
   if (document.fullscreenElement) {
     try {
       await document.exitFullscreen();
@@ -971,19 +1087,17 @@ async function toggleGridFullscreen() {
     }
     return;
   }
-  if (typeof gridElement.requestFullscreen !== 'function') {
-    document.querySelector('#split-summary').textContent = 'Este navegador não oferece tela cheia.';
-    return;
-  }
   fullscreenAllActive = fullscreenAll && availableDroneCount() > 1;
   if (fullscreenAllActive) renderDroneTiles(dashboardRole);
-  try {
-    await gridElement.requestFullscreen();
-  } catch {
-    fullscreenAllActive = false;
-    renderDroneTiles(dashboardRole);
-    document.querySelector('#split-summary').textContent = 'Não foi possível abrir a tela cheia neste navegador.';
+  const request = gridElement.requestFullscreen || gridElement.webkitRequestFullscreen;
+  if (typeof request === 'function') {
+    try {
+      await request.call(gridElement);
+      return;
+    } catch {}
   }
+  gridElement.classList.add('grid-fullscreen-fallback');
+  updateFullscreenButton();
 }
 
 fullscreenButton.addEventListener('click', () => {
@@ -993,14 +1107,14 @@ fullscreenButton.addEventListener('click', () => {
 fullscreenToggle.addEventListener('change', () => {
   fullscreenAll = fullscreenToggle.checked;
   saveFullscreenAll();
-  if (document.fullscreenElement === gridElement) {
+  if (isGridFullscreen()) {
     fullscreenAllActive = fullscreenAll && availableDroneCount() > 1;
     renderDroneTiles(dashboardRole);
   }
 });
 
 document.addEventListener('fullscreenchange', () => {
-  if (document.fullscreenElement !== gridElement && fullscreenAllActive) {
+  if (!isGridFullscreen() && fullscreenAllActive) {
     fullscreenAllActive = false;
     renderDroneTiles(dashboardRole);
   }
@@ -1207,6 +1321,61 @@ document.querySelectorAll('.nav-link').forEach((link) => {
     document.querySelectorAll('.nav-link').forEach((item) => item.classList.remove('active'));
     link.classList.add('active');
   });
+});
+
+document.querySelector('#change-password-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const feedback = document.querySelector('#password-feedback');
+  feedback.textContent = '';
+  if (!supabaseEnabled) {
+    feedback.textContent = 'Altere DASHBOARD_PASSWORD no arquivo .env e reinicie o painel local.';
+    return;
+  }
+  const password = document.querySelector('#new-password').value;
+  const confirm = document.querySelector('#confirm-password').value;
+  if (password.length < 12) {
+    feedback.textContent = 'A senha deve ter pelo menos 12 caracteres.';
+    return;
+  }
+  if (password !== confirm) {
+    feedback.textContent = 'As senhas não coincidem.';
+    return;
+  }
+  try {
+    await request('/api/change-password', { method: 'POST', body: JSON.stringify({ password }) });
+    event.target.reset();
+    feedback.textContent = 'Senha atualizada com sucesso.';
+  } catch (error) {
+    feedback.textContent = error.message;
+  }
+});
+
+document.querySelector('#create-user-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const feedback = document.querySelector('#create-user-feedback');
+  feedback.textContent = '';
+  const email = document.querySelector('#create-user-email').value.trim();
+  const password = document.querySelector('#create-user-password').value;
+  try {
+    await request('/api/admin-users', { method: 'POST', body: JSON.stringify({ email, password }) });
+    event.target.reset();
+    feedback.textContent = 'Administrador criado com sucesso.';
+    await loadUsers();
+  } catch (error) {
+    feedback.textContent = error.message;
+  }
+});
+
+document.querySelector('#users-list').addEventListener('click', async (event) => {
+  const button = event.target.closest('[data-delete-user]');
+  if (!button) return;
+  if (!window.confirm('Excluir este administrador e encerrar o acesso dele ao painel?')) return;
+  try {
+    await request(`/api/admin-users?userId=${encodeURIComponent(button.dataset.deleteUser)}`, { method: 'DELETE' });
+    await loadUsers();
+  } catch (error) {
+    document.querySelector('#create-user-feedback').textContent = error.message;
+  }
 });
 
 async function initializeAccess() {

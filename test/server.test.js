@@ -221,7 +221,7 @@ after(async () => {
 test('protege o painel, autentica e encerra a sessão', async () => {
   const homepage = await api('/');
   assert.equal(homepage.status, 200);
-  assert.match(await homepage.text(), /Vigia/);
+  assert.match(await homepage.text(), /COPPM VIGIA/);
   assert.match(homepage.headers.get('content-security-policy'), /script-src 'self' https:\/\/static\.cloudflareinsights\.com/);
   const anonymousSession = await api('/api/session');
   assert.equal(anonymousSession.status, 200);
@@ -534,4 +534,38 @@ test('QR por drone restringe o convidado à transmissão selecionada', async () 
   assert.equal((await session.json()).dronePath, 'drone-2');
   assert.equal((await api('/live/mavic3t/index.m3u8', { cookie: viewerCookie })).status, 403);
   assert.equal((await api('/live/drone-2/index.m3u8', { cookie: viewerCookie })).status, 200);
+});
+
+test('contabiliza espectadores assistindo por drone somente para administrador', async () => {
+  await signIn();
+  assert.equal((await api('/api/viewer-stats')).status, 401);
+  assert.equal((await api('/api/viewer-stats', { authenticated: true })).status, 200);
+  const initial = await (await api('/api/viewer-stats', { authenticated: true })).json();
+  assert.equal(typeof initial.total, 'number');
+  assert.equal(typeof initial.byDrone, 'object');
+
+  const generated = await api('/api/access-link?dronePath=drone-2', {
+    method: 'POST',
+    body: JSON.stringify({ dronePath: 'drone-2', droneName: 'Drone 2' }),
+    authenticated: true,
+  });
+  const share = await generated.json();
+  const first = await api('/api/viewer-link-login', {
+    method: 'POST',
+    body: JSON.stringify({ token: share.token }),
+  });
+  const firstCookie = first.headers.get('set-cookie').split(';')[0];
+  const second = await api('/api/viewer-link-login', {
+    method: 'POST',
+    body: JSON.stringify({ token: share.token }),
+  });
+  assert.equal(second.status, 200);
+
+  const stats = await (await api('/api/viewer-stats', { authenticated: true })).json();
+  assert.equal(stats.byDrone['drone-2'], 2);
+  assert.ok(stats.total >= 2);
+
+  await api('/api/logout', { method: 'POST', cookie: firstCookie });
+  const afterLogout = await (await api('/api/viewer-stats', { authenticated: true })).json();
+  assert.equal(afterLogout.byDrone['drone-2'], 1);
 });

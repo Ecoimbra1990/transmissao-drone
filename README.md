@@ -2,6 +2,23 @@
 
 Painel para acompanhar múltiplos fluxos RTMP de drones via HLS, com multitela e gravações.
 
+## Identidade visual — Polícia Militar da Bahia
+
+O painel adota a identidade COPPM VIGIA com base no sistema visual fornecido:
+
+- **Canvas** `#dcd3bd`, **superfícies escuras** `#00000099` / `#111111`, **texto** `#111111` / `#ffffff` e **destaque informativo** `#8ab4f8`.
+- **Tipografia**: Montserrat (títulos e ações), Oswald (rótulos e cabeçalhos de seção em caixa alta) e Open Sans (corpo).
+- **Forma**: cantos retos (`2px`), contraste plano, sombras leves apenas em painéis e barras de status.
+- **Responsivo**: sidebar recolhe no topo em telas estreitas, grade multitela vira coluna única, alvos de toque mínimos de `44px`.
+
+## Compatibilidade iOS / Safari
+
+- Reprodução via **HLS nativo** (`application/vnd.apple.mpegurl`) priorizada em iPhone, iPad e macOS, sem depender de Media Source Extensions.
+- Atributos `playsinline`, `webkit-playsinline` e `x-webkit-airplay="allow"` para evitar reprodução forçada em tela cheia e permitir AirPlay.
+- `viewport-fit=cover` e `100dvh` para respeitar a área segura do dispositivo.
+- **Tela cheia**: usa `webkitRequestFullscreen` quando disponível e fallback em modo tela cheia por CSS quando a API de Fullscreen de elemento não existe no Safari iOS; o vídeo individual continua com o controle nativo do Safari.
+- Limitações conhecidas: a seleção manual de qualidade e a leitura de estimativa de banda dependem do HLS nativo e podem não estar disponíveis no Safari iOS.
+
 ## O que já está incluído
 
 - Acesso administrativo local por usuário/senha, com sessão protegida por cookie `HttpOnly` e limite de tentativas; o site hospedado usa Supabase Auth.
@@ -10,6 +27,8 @@ Painel para acompanhar múltiplos fluxos RTMP de drones via HLS, com multitela e
 - O administrador pode substituir ou revogar o link; isso invalida links anteriores e encerra sessões de convidados.
 - Ingestão RTMP e reprodução web via HLS, com autenticação do publisher e do leitor.
 - Gravação automática em segmentos MP4; arquivos mantidos por sete dias e listados no painel para download.
+- **Espectadores assistindo**: contagem de sessões ativas de convidados em tempo real, total e por drone, exibida na faixa de status e em cada cartão de transmissão (`/api/viewer-stats`).
+- **Gestão de usuários** (modo Supabase): criar e excluir administradores, alterar a própria senha (`/api/admin-users`, `/api/change-password`). No painel local as credenciais permanecem no `.env`.
 
 Cada drone usa um caminho RTMP seguro (por exemplo, `mavic3t` ou `drone-2`). O painel não se conecta diretamente ao DJI Cloud Service; o serviço DJI precisa publicar para o destino RTMP apresentado pelo painel.
 

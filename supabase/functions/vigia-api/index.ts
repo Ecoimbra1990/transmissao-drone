@@ -235,6 +235,96 @@ async function handle(request: Request): Promise<Response> {
     return respond(204);
   }
 
+  if (path === '/api/viewer-stats' && request.method === 'GET') {
+    const admin = await adminFromRequest(request);
+    if (!admin) return respond(401, { error: 'Acesso restrito ao administrador.' });
+    const nowIso = new Date().toISOString();
+    const { data: sessions, error } = await supabase
+      .from('vigia_viewer_sessions')
+      .select('link_id, expires_at, vigia_viewer_links!inner(drone_path)')
+      .gt('expires_at', nowIso);
+    if (error) throw error;
+    const byDrone: Record<string, number> = {};
+    for (const row of sessions || []) {
+      const dronePath = (row as any).vigia_viewer_links?.drone_path;
+      if (typeof dronePath === 'string') byDrone[dronePath] = (byDrone[dronePath] || 0) + 1;
+    }
+    const total = Object.values(byDrone).reduce((sum, value) => sum + value, 0);
+    return respond(200, { total, byDrone });
+  }
+
+  if (path === '/api/admin-users') {
+    const admin = await adminFromRequest(request);
+    if (!admin) return respond(401, { error: 'Acesso restrito ao administrador.' });
+    if (request.method === 'GET') {
+      const { data: admins, error } = await supabase
+        .from('vigia_admins')
+        .select('user_id, created_at')
+        .order('created_at', { ascending: true });
+      if (error) throw error;
+      const users = [];
+      for (const row of admins || []) {
+        const { data: userData, error: userError } = await supabase.auth.admin.getUserById(row.user_id);
+        if (userError) throw userError;
+        users.push({
+          id: row.user_id,
+          email: userData.user?.email || '',
+          createdAt: row.created_at,
+          isSelf: row.user_id === admin.id,
+        });
+      }
+      return respond(200, { users });
+    }
+    if (request.method === 'POST') {
+      let payload: { email?: unknown; password?: unknown };
+      try { payload = await request.json(); } catch { return respond(400, { error: 'Dados inválidos.' }); }
+      const email = typeof payload?.email === 'string' ? payload.email.trim().toLowerCase() : '';
+      const password = typeof payload?.password === 'string' ? payload.password : '';
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) {
+        return respond(400, { error: 'E-mail inválido.' });
+      }
+      if (password.length < 12 || password.length > 128) {
+        return respond(400, { error: 'A senha deve ter pelo menos 12 caracteres.' });
+      }
+      const { data: created, error: createError } = await supabase.auth.admin.createUser({
+        email,
+        password,
+        email_confirm: true,
+      });
+      if (createError) return respond(400, { error: createError.message || 'Não foi possível criar o usuário.' });
+      const { error: insertError } = await supabase
+        .from('vigia_admins')
+        .upsert({ user_id: created.user.id }, { onConflict: 'user_id' });
+      if (insertError) throw insertError;
+      return respond(200, { user: { id: created.user.id, email, isSelf: false } });
+    }
+    if (request.method === 'DELETE') {
+      const userId = new URL(request.url).searchParams.get('userId');
+      if (!userId || !/^[0-9a-f-]{36}$/i.test(userId)) return respond(400, { error: 'Usuário inválido.' });
+      if (userId === admin.id) return respond(400, { error: 'Você não pode excluir o próprio acesso.' });
+      const { error: deleteAdminError } = await supabase.from('vigia_admins').delete().eq('user_id', userId);
+      if (deleteAdminError) throw deleteAdminError;
+      const { error: deleteUserError } = await supabase.auth.admin.deleteUser(userId);
+      if (deleteUserError) throw deleteUserError;
+      return respond(204);
+    }
+    return respond(405, { error: 'Método não permitido.' });
+  }
+
+  if (path === '/api/change-password' && request.method === 'POST') {
+    const admin = await adminFromRequest(request);
+    if (!admin) return respond(401, { error: 'Acesso restrito ao administrador.' });
+    let payload: { password?: unknown };
+    try { payload = await request.json(); } catch { return respond(400, { error: 'Dados inválidos.' }); }
+    const password = typeof payload?.password === 'string' ? payload.password : '';
+    if (password.length < 12 || password.length > 128) {
+      return respond(400, { error: 'A senha deve ter pelo menos 12 caracteres.' });
+    }
+    const { error } = await supabase.auth.admin.updateUserById(admin.id, { password });
+    if (error) throw error;
+    return respond(200, { ok: true });
+  }
+
   if (path === '/api/streams') {
     const admin = await adminFromRequest(request);
     if (!admin) return respond(401, { error: 'Apenas o administrador pode gerenciar os drones.' });
@@ -244,7 +334,20 @@ async function handle(request: Request): Promise<Response> {
         .select('path, name')
         .order('created_at', { ascending: true });
       if (error) throw error;
-      return respond(200, { streams });
+      const { data: sessions, error: sessionsError } = await supabase
+        .from('vigia_viewer_sessions')
+        .select('link_id, expires_at, vigia_viewer_links!inner(drone_path)')
+        .gt('expires_at', new Date().toISOString());
+      if (sessionsError) throw sessionsError;
+      const byDrone: Record<string, number> = {};
+      for (const row of sessions || []) {
+        const dronePath = (row as any).vigia_viewer_links?.drone_path;
+        if (typeof dronePath === 'string') byDrone[dronePath] = (byDrone[dronePath] || 0) + 1;
+      }
+      return respond(200, {
+        streams: (streams || []).map((stream: any) => ({ ...stream, viewerCount: byDrone[stream.path] || 0 })),
+        viewerTotal: Object.values(byDrone).reduce((sum, value) => sum + value, 0),
+      });
     }
     if (request.method === 'POST') {
       let payload: { path?: unknown; name?: unknown };
