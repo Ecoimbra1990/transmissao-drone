@@ -363,10 +363,7 @@ async function loadCloudDrones() {
 
 function currentShareDrone() {
   const selectedPath = document.querySelector('#share-drone-select').value;
-  return droneList.find((drone) => drone.path === selectedPath)
-    || liveStreams.find((stream) => stream.path === selectedPath)
-    || droneList[0]
-    || defaultDrones[0];
+  return liveStreams.find((stream) => stream.path === selectedPath) || null;
 }
 
 function configuredDrone(path) {
@@ -471,12 +468,10 @@ function renderDroneTiles(role) {
 
   const select = document.querySelector('#share-drone-select');
   const selectedPath = select.value;
-  const shareOptions = droneList.map((drone) => ({ path: drone.path, name: drone.name }));
-  for (const stream of liveStreams) {
-    if (!shareOptions.some((drone) => drone.path === stream.path)) {
-      shareOptions.push({ path: stream.path, name: `${configuredDrone(stream.path).name} (stream ativo)` });
-    }
-  }
+  const shareOptions = liveStreams.map((stream) => ({
+    path: stream.path,
+    name: configuredDrone(stream.path).name,
+  }));
   select.innerHTML = shareOptions.map((drone) =>
     `<option value="${escapeHtml(drone.path)}">${escapeHtml(drone.name)}</option>`).join('');
   if (shareOptions.some((drone) => drone.path === selectedPath)) select.value = selectedPath;
@@ -972,8 +967,12 @@ async function loadRecordings() {
 }
 
 async function loadAccessLink() {
+  const drone = currentShareDrone();
+  if (!drone) {
+    await displayAccessLink({});
+    return;
+  }
   try {
-    const drone = currentShareDrone();
     const path = `?dronePath=${encodeURIComponent(drone.path)}`;
     const share = await request(`/api/access-link${path}`);
     await displayAccessLink(share);
@@ -987,7 +986,9 @@ let activeShareUrl;
 
 async function displayAccessLink({ token, baseUrl, dronePath, droneName }) {
   const qrCanvas = document.querySelector('#share-qr');
-  const hasLink = Boolean(token);
+  const selectedDrone = currentShareDrone();
+  const hasLink = Boolean(token) && Boolean(selectedDrone);
+  document.querySelector('#generate-link-button').disabled = !selectedDrone;
   qrCanvas.classList.toggle('hidden', !hasLink);
   document.querySelector('#qr-empty').classList.toggle('hidden', hasLink);
   document.querySelector('#share-link').classList.toggle('hidden', !hasLink);
@@ -996,12 +997,13 @@ async function displayAccessLink({ token, baseUrl, dronePath, droneName }) {
   document.querySelector('#whatsapp-link-button').classList.toggle('hidden', !hasLink);
   document.querySelector('#revoke-link-button').classList.toggle('hidden', !hasLink);
   document.querySelector('#generate-link-button').textContent = hasLink ? 'Gerar novo QR code' : 'Gerar QR code';
-  const selectedDrone = currentShareDrone();
-  const identifiedName = droneName || selectedDrone.name;
-  const identifiedPath = dronePath || selectedDrone.path;
-  document.querySelector('#share-state').textContent = hasLink
-    ? `Link de ${identifiedName} (stream ${identifiedPath}) ativo até ser revogado ou substituído.`
-    : `Crie um QR code para ${identifiedName} (stream ${identifiedPath}).`;
+  const identifiedPath = dronePath || selectedDrone?.path || '';
+  const identifiedName = droneName || selectedDrone?.name || identifiedPath;
+  document.querySelector('#share-state').textContent = !selectedDrone
+    ? 'Nenhuma transmissão ativa. O QR code aparece quando um drone publicar.'
+    : hasLink
+      ? `Link de ${identifiedName} (stream ${identifiedPath}) ativo até ser revogado ou substituído.`
+      : `Crie um QR code para ${identifiedName} (stream ${identifiedPath}).`;
   activeShareUrl = null;
   if (!hasLink) return;
 
@@ -1062,6 +1064,7 @@ document.querySelector('#generate-link-button').addEventListener('click', async 
   const feedback = document.querySelector('#share-feedback');
   feedback.textContent = '';
   const drone = currentShareDrone();
+  if (!drone) return;
   try {
     const path = `/api/access-link?dronePath=${encodeURIComponent(drone.path)}`;
     const share = await request(path, {
@@ -1233,8 +1236,6 @@ document.querySelector('#add-drone-button').addEventListener('click', async () =
     return;
   }
   renderDroneTiles('admin');
-  document.querySelector('#share-drone-select').value = path;
-  loadAccessLink();
 });
 
 document.querySelector('#drone-grid').addEventListener('change', async (event) => {

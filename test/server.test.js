@@ -81,7 +81,7 @@ function makeStreamTicket(dronePath, lifetimeSeconds = 600) {
   return `${signingInput}.${signature}`;
 }
 
-async function startServer(port) {
+async function startServer(port, databaseFile = dbFile) {
   const listenPort = port ?? await getFreePort();
   const serverOrigin = `http://127.0.0.1:${listenPort}`;
   const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'server.js'], {
@@ -101,7 +101,7 @@ async function startServer(port) {
       MEDIAMTX_EXECUTABLE: `${process.cwd()}\\missing-mediamtx.exe`,
       PUBLIC_BASE_URL: 'https://public.example.test',
       RECORDINGS_DIR: `${process.cwd()}\\test-recordings`,
-      VIGIA_DB_FILE: dbFile,
+      VIGIA_DB_FILE: databaseFile,
     },
     stdio: 'ignore',
   });
@@ -741,7 +741,7 @@ test('persiste usuários, links, sessões e espectadores no SQLite após reinici
 
 test('identifica streams e drones para gerar QR por drone e persiste no SQLite', async () => {
   const initial = await (await api('/api/streams', { authenticated: true })).json();
-  assert.ok(initial.streams.some((stream) => stream.path === 'mavic3t' && stream.name === 'DJI Mavic 3T'));
+  assert.ok(Array.isArray(initial.streams));
 
   const created = await api('/api/streams', {
     method: 'POST',
@@ -772,7 +772,6 @@ test('identifica streams e drones para gerar QR por drone e persiste no SQLite',
   await startServer();
 
   const streams = await (await api('/api/streams', { authenticated: true })).json();
-  assert.ok(streams.streams.some((stream) => stream.path === 'mavic3t' && stream.name === 'DJI Mavic 3T'));
   assert.ok(streams.streams.some((stream) => stream.path === 'drone-7' && stream.name === 'Drone 7'));
   assert.ok(streams.streams.some((stream) => stream.path === 'drone-8' && stream.name === 'Drone 8'));
   const persistedShare = await (await api('/api/access-link?dronePath=drone-7', { authenticated: true })).json();
@@ -783,4 +782,26 @@ test('identifica streams e drones para gerar QR por drone e persiste no SQLite',
   assert.equal(removed.status, 204);
   const afterDelete = await (await api('/api/streams', { authenticated: true })).json();
   assert.equal(afterDelete.streams.some((stream) => stream.path === 'drone-8'), false);
+});
+
+test('não cria drone padrão no QR quando nenhuma transmissão está ativa', async () => {
+  const freshDb = join(tmpdir(), 'vigia-empty-test.db');
+  await rm(freshDb, { force: true });
+  await rm(`${freshDb}-wal`, { force: true });
+  await rm(`${freshDb}-shm`, { force: true });
+  const savedOrigin = origin;
+  const savedCookie = cookie;
+  try {
+    await startServer(undefined, freshDb);
+    await signIn();
+    const streams = await (await api('/api/streams', { authenticated: true })).json();
+    assert.deepEqual(streams.streams, []);
+  } finally {
+    await stopServer();
+    origin = savedOrigin;
+    cookie = savedCookie;
+    await rm(freshDb, { force: true });
+    await rm(`${freshDb}-wal`, { force: true });
+    await rm(`${freshDb}-shm`, { force: true });
+  }
 });

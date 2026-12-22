@@ -239,10 +239,6 @@ function readStreams() {
 }
 
 function loadStreams() {
-  if (usersDb.prepare('SELECT COUNT(*) AS total FROM vigia_streams').get().total === 0) {
-    usersDb.prepare('INSERT INTO vigia_streams (path, name, created_at) VALUES (?, ?, ?)')
-      .run('mavic3t', 'DJI Mavic 3T', new Date().toISOString());
-  }
   return readStreams();
 }
 
