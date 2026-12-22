@@ -1,7 +1,9 @@
 node_modules/
 dist/
 .env
-vigia-users.json
+vigia.db
+vigia.db-wal
+vigia.db-shm
 recordings/
 hls-cache/
 tools/

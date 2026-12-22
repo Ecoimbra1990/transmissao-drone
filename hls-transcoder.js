@@ -20,6 +20,7 @@ export function buildHlsTranscodeArguments({ inputUrl, outputDirectory, dronePat
   ].join(';');
   const args = [
     '-hide_banner', '-loglevel', 'warning', '-nostdin',
+    '-fflags', 'nobuffer', '-probesize', '32', '-analyzeduration', '0',
     '-rtmp_live', 'live', '-i', inputUrl,
     '-filter_complex', filters,
   ];
@@ -36,7 +37,8 @@ export function buildHlsTranscodeArguments({ inputUrl, outputDirectory, dronePat
       `-b:v:${index}`, rendition.bitrate,
       `-maxrate:v:${index}`, rendition.bitrate,
       `-bufsize:v:${index}`, rendition.buffer,
-      `-g:v:${index}`, '60',
+      `-g:v:${index}`, '30',
+      `-keyint_min:v:${index}`, '30',
       `-sc_threshold:v:${index}`, '0',
     );
     if (hasAudio) args.push(`-c:a:${index}`, 'aac', `-b:a:${index}`, '128k');
@@ -45,10 +47,10 @@ export function buildHlsTranscodeArguments({ inputUrl, outputDirectory, dronePat
   const streamMap = renditions.map((rendition, index) =>
     `v:${index}${hasAudio ? `,a:${index}` : ''},name:${rendition.name}`).join(' ');
   args.push(
-    '-force_key_frames', 'expr:gte(t,n_forced*2)',
+    '-force_key_frames', 'expr:gte(t,n_forced*1)',
     '-var_stream_map', streamMap,
     '-master_pl_name', 'index.m3u8',
-    '-hls_time', '2',
+    '-hls_time', '1',
     '-hls_list_size', '6',
     '-hls_delete_threshold', '2',
     '-hls_flags', 'delete_segments+append_list+independent_segments+program_date_time',

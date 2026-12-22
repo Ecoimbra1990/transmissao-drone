@@ -1,7 +1,8 @@
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { createReadStream } from 'node:fs';
-import { readFile, readdir, stat, access, writeFile, rename, unlink } from 'node:fs/promises';
+import { readFile, readdir, stat, access } from 'node:fs/promises';
+import { DatabaseSync } from 'node:sqlite';
 import { createServer as createTcpServer, createConnection, isIP } from 'node:net';
 import { createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { extname, join, relative, resolve, sep } from 'node:path';
@@ -12,7 +13,7 @@ import { createHlsTranscoder } from './hls-transcoder.js';
 const root = fileURLToPath(new URL('.', import.meta.url));
 const publicDir = resolve(root, 'dist');
 const recordingsDir = resolve(process.env.RECORDINGS_DIR || join(root, 'recordings'));
-const usersFile = resolve(process.env.VIGIA_USERS_FILE || join(root, 'vigia-users.json'));
+const dbFile = resolve(process.env.VIGIA_DB_FILE || join(root, 'vigia.db'));
 const port = Number(process.env.PORT || 3000);
 const host = process.env.HOST || '0.0.0.0';
 const mediaExecutable = resolve(process.env.MEDIAMTX_EXECUTABLE || join(root, 'tools', 'mediamtx', 'mediamtx.exe'));
@@ -90,8 +91,48 @@ if (process.env.PUBLIC_BASE_URL) {
 }
 const publicBaseUrl = shareBaseUrl ? new URL(shareBaseUrl) : null;
 
+const usersDb = new DatabaseSync(dbFile);
+usersDb.exec(`
+  PRAGMA journal_mode = WAL;
+  PRAGMA foreign_keys = ON;
+  CREATE TABLE IF NOT EXISTS vigia_admins (
+    id TEXT PRIMARY KEY,
+    username TEXT NOT NULL UNIQUE,
+    salt TEXT NOT NULL,
+    hash TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS vigia_viewer_links (
+    token TEXT PRIMARY KEY,
+    drone_path TEXT NOT NULL UNIQUE,
+    drone_name TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS vigia_streams (
+    path TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS vigia_sessions (
+    token TEXT PRIMARY KEY,
+    role TEXT NOT NULL,
+    user_id TEXT,
+    drone_path TEXT,
+    drone_name TEXT,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS vigia_sessions_expires ON vigia_sessions(expires_at);
+  CREATE TABLE IF NOT EXISTS vigia_viewer_sessions (
+    token TEXT PRIMARY KEY,
+    link_token TEXT NOT NULL REFERENCES vigia_viewer_links(token) ON DELETE CASCADE,
+    drone_path TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS vigia_viewer_sessions_expires ON vigia_viewer_sessions(expires_at);
+`);
 let adminUsers = [];
-let usersWriteQueue = Promise.resolve();
 
 function normalizeUsername(value) {
   return typeof value === 'string' ? value.trim().toLowerCase() : '';
@@ -119,56 +160,137 @@ function publicAdminUser(user, currentUserId) {
   };
 }
 
-async function persistAdminUsers() {
-  const snapshot = JSON.stringify({ users: adminUsers }, null, 2);
-  usersWriteQueue = usersWriteQueue.then(async () => {
-    const tempFile = `${usersFile}.${randomBytes(6).toString('hex')}.tmp`;
-    await writeFile(tempFile, snapshot, { encoding: 'utf8', mode: 0o600 });
-    try {
-      await rename(tempFile, usersFile);
-    } catch (error) {
-      await unlink(tempFile).catch(() => {});
-      throw error;
-    }
-  });
-  await usersWriteQueue;
+function readAdminUsers() {
+  return usersDb.prepare('SELECT id, username, salt, hash, created_at FROM vigia_admins ORDER BY created_at, id').all()
+    .map((row) => ({
+      id: row.id,
+      username: row.username,
+      salt: row.salt,
+      hash: row.hash,
+      createdAt: row.created_at,
+    }));
 }
 
-async function loadAdminUsers() {
-  let parsed = null;
-  try {
-    parsed = JSON.parse(await readFile(usersFile, 'utf8'));
-  } catch (error) {
-    if (error.code !== 'ENOENT') throw error;
-  }
-  const valid = Array.isArray(parsed?.users) ? parsed.users.filter((user) => user
-    && typeof user.id === 'string'
-    && typeof user.username === 'string'
-    && /^[a-z0-9._@-]{3,100}$/.test(user.id)
-    && typeof user.salt === 'string'
-    && typeof user.hash === 'string'
-    && /^[0-9a-f]{32}$/i.test(user.salt)
-    && /^[0-9a-f]{128}$/i.test(user.hash)) : [];
-  if (valid.length) {
-    adminUsers = valid.map((user) => ({
-      id: user.id,
-      username: user.username,
-      salt: user.salt,
-      hash: user.hash,
-      createdAt: user.createdAt || new Date().toISOString(),
-    }));
-    return;
-  }
+function loadAdminUsers() {
+  adminUsers = readAdminUsers();
+  if (adminUsers.length) return;
   const seedId = normalizeUsername(dashboardUser);
   const credentials = hashPassword(dashboardPassword);
-  adminUsers = [{
-    id: seedId,
-    username: seedId,
-    ...credentials,
-    createdAt: new Date().toISOString(),
-  }];
-  await persistAdminUsers();
+  usersDb.prepare('INSERT INTO vigia_admins (id, username, salt, hash, created_at) VALUES (?, ?, ?, ?, ?)')
+    .run(seedId, seedId, credentials.salt, credentials.hash, new Date().toISOString());
+  adminUsers = readAdminUsers();
 }
+
+function insertAdminUser(username, password) {
+  const credentials = hashPassword(password);
+  const createdAt = new Date().toISOString();
+  usersDb.prepare('INSERT INTO vigia_admins (id, username, salt, hash, created_at) VALUES (?, ?, ?, ?, ?)')
+    .run(username, username, credentials.salt, credentials.hash, createdAt);
+  const user = { id: username, username, ...credentials, createdAt };
+  adminUsers.push(user);
+  return user;
+}
+
+function removeAdminUser(userId) {
+  const result = usersDb.prepare('DELETE FROM vigia_admins WHERE id = ?').run(userId);
+  if (result.changes) adminUsers = adminUsers.filter((user) => user.id !== userId);
+  return result.changes > 0;
+}
+
+function updateAdminPassword(userId, password) {
+  const credentials = hashPassword(password);
+  usersDb.prepare('UPDATE vigia_admins SET salt = ?, hash = ? WHERE id = ?')
+    .run(credentials.salt, credentials.hash, userId);
+  const user = adminUsers.find((item) => item.id === userId);
+  if (user) Object.assign(user, credentials);
+}
+
+const insertSessionStmt = usersDb.prepare('INSERT INTO vigia_sessions (token, role, user_id, drone_path, drone_name, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)');
+const deleteSessionStmt = usersDb.prepare('DELETE FROM vigia_sessions WHERE token = ?');
+const refreshSessionStmt = usersDb.prepare('UPDATE vigia_sessions SET expires_at = ? WHERE token = ?');
+const insertViewerSessionStmt = usersDb.prepare('INSERT INTO vigia_viewer_sessions (token, link_token, drone_path, created_at, expires_at) VALUES (?, ?, ?, ?, ?)');
+const deleteViewerSessionStmt = usersDb.prepare('DELETE FROM vigia_viewer_sessions WHERE token = ?');
+const refreshViewerSessionStmt = usersDb.prepare('UPDATE vigia_viewer_sessions SET expires_at = ? WHERE token = ?');
+const insertViewerLinkStmt = usersDb.prepare('INSERT INTO vigia_viewer_links (token, drone_path, drone_name, created_at) VALUES (?, ?, ?, ?)');
+const deleteViewerLinkStmt = usersDb.prepare('DELETE FROM vigia_viewer_links WHERE drone_path = ?');
+
+function loadPersistedState() {
+  const nowIso = new Date().toISOString();
+  usersDb.prepare('DELETE FROM vigia_sessions WHERE expires_at <= ?').run(nowIso);
+  usersDb.prepare('DELETE FROM vigia_viewer_sessions WHERE expires_at <= ?').run(nowIso);
+  for (const row of usersDb.prepare('SELECT token, role, user_id, drone_path, drone_name, expires_at FROM vigia_sessions').all()) {
+    sessions.set(row.token, {
+      role: row.role,
+      ...(row.user_id ? { userId: row.user_id } : {}),
+      ...(row.drone_path ? { dronePath: row.drone_path, droneName: row.drone_name } : {}),
+      expiresAt: Date.parse(row.expires_at),
+    });
+  }
+  for (const row of usersDb.prepare('SELECT token, drone_path, drone_name FROM vigia_viewer_links').all()) {
+    activeViewerTokens.set(row.drone_path, row.token);
+    viewerTokens.set(row.token, { path: row.drone_path, name: row.drone_name });
+  }
+}
+
+let configuredStreams = [];
+
+function readStreams() {
+  return usersDb.prepare('SELECT path, name FROM vigia_streams ORDER BY created_at, path').all();
+}
+
+function loadStreams() {
+  if (usersDb.prepare('SELECT COUNT(*) AS total FROM vigia_streams').get().total === 0) {
+    usersDb.prepare('INSERT INTO vigia_streams (path, name, created_at) VALUES (?, ?, ?)')
+      .run('mavic3t', 'DJI Mavic 3T', new Date().toISOString());
+  }
+  return readStreams();
+}
+
+function upsertStream(path, name) {
+  usersDb.prepare('INSERT INTO vigia_streams (path, name, created_at) VALUES (?, ?, ?) ON CONFLICT(path) DO UPDATE SET name = excluded.name')
+    .run(path, name, new Date().toISOString());
+  configuredStreams = readStreams();
+}
+
+function removeStream(path) {
+  usersDb.prepare('DELETE FROM vigia_streams WHERE path = ?').run(path);
+  configuredStreams = readStreams();
+}
+
+function persistSession(token, session) {
+  insertSessionStmt.run(
+    token, session.role, session.userId || null, session.dronePath || null, session.droneName || null,
+    new Date().toISOString(), new Date(session.expiresAt).toISOString(),
+  );
+  if (session.role === 'viewer') {
+    const linkToken = activeViewerTokens.get(session.dronePath);
+    if (linkToken) {
+      insertViewerSessionStmt.run(token, linkToken, session.dronePath,
+        new Date().toISOString(), new Date(session.expiresAt).toISOString());
+    }
+  }
+}
+
+function deleteSession(token) {
+  sessions.delete(token);
+  deleteSessionStmt.run(token);
+  deleteViewerSessionStmt.run(token);
+}
+
+function refreshSession(token, session) {
+  const expiresIso = new Date(session.expiresAt).toISOString();
+  refreshSessionStmt.run(expiresIso, token);
+  if (session.role === 'viewer') refreshViewerSessionStmt.run(expiresIso, token);
+}
+
+function revokeSessionsWhere(predicate) {
+  for (const [token, session] of sessions) {
+    if (predicate(token, session)) deleteSession(token);
+  }
+  const nowIso = new Date().toISOString();
+  usersDb.prepare('DELETE FROM vigia_sessions WHERE expires_at <= ?').run(nowIso);
+}
+
 const mimeTypes = {
   '.css': 'text/css; charset=utf-8',
   '.html': 'text/html; charset=utf-8',
@@ -191,10 +313,11 @@ function sessionFrom(request) {
   const session = token && sessions.get(token);
   if (!session) return null;
   if (session.expiresAt <= Date.now()) {
-    sessions.delete(token);
+    deleteSession(token);
     return null;
   }
   session.expiresAt = Date.now() + sessionLifetime;
+  refreshSession(token, session);
   return token;
 }
 
@@ -228,36 +351,36 @@ function sessionCookie(token, request, maxAge = sessionLifetime / 1000) {
 
 function createSession(role, drone = null, userId = null) {
   const token = randomBytes(32).toString('base64url');
-  sessions.set(token, {
+  const session = {
     role,
     ...(userId ? { userId } : {}),
     ...(drone ? { dronePath: drone.path, droneName: drone.name } : {}),
     expiresAt: Date.now() + sessionLifetime,
-  });
+  };
+  sessions.set(token, session);
+  persistSession(token, session);
   return token;
 }
 
 function revokeAdminSessions(userId, exceptToken = null) {
-  for (const [token, session] of sessions) {
-    if (session.role === 'admin' && session.userId === userId && token !== exceptToken) sessions.delete(token);
-  }
+  revokeSessionsWhere((token, session) => session.role === 'admin' && session.userId === userId && token !== exceptToken);
 }
 
 function revokeViewerSessions(dronePath) {
-  for (const [token, session] of sessions) {
-    if (session.role === 'viewer' && (!dronePath || session.dronePath === dronePath)) sessions.delete(token);
-  }
+  revokeSessionsWhere((_token, session) => session.role === 'viewer' && (!dronePath || session.dronePath === dronePath));
+  if (dronePath) usersDb.prepare('DELETE FROM vigia_viewer_sessions WHERE drone_path = ?').run(dronePath);
+  else usersDb.prepare('DELETE FROM vigia_viewer_sessions').run();
 }
 
 function viewerStats() {
-  const now = Date.now();
+  const nowIso = new Date().toISOString();
   const byDrone = {};
   let total = 0;
-  for (const session of sessions.values()) {
-    if (session.role !== 'viewer' || session.expiresAt <= now) continue;
-    total += 1;
-    const key = session.dronePath || 'unknown';
-    byDrone[key] = (byDrone[key] || 0) + 1;
+  const rows = usersDb.prepare('SELECT drone_path, COUNT(*) AS count FROM vigia_viewer_sessions WHERE expires_at > ? GROUP BY drone_path').all(nowIso);
+  for (const row of rows) {
+    const key = row.drone_path || 'unknown';
+    byDrone[key] = row.count;
+    total += row.count;
   }
   return { total, byDrone };
 }
@@ -747,7 +870,7 @@ async function handle(request, response) {
   }
 
   if (pathname === '/api/logout' && request.method === 'POST') {
-    if (sessionToken) sessions.delete(sessionToken);
+    if (sessionToken) deleteSession(sessionToken);
     return sendJson(response, 204, null, {
       'Set-Cookie': sessionCookie('', request, 0),
     });
@@ -776,15 +899,13 @@ async function handle(request, response) {
       if (adminUsers.some((user) => user.id === username)) {
         return sendJson(response, 409, { error: 'Este usuário já está cadastrado.' });
       }
-      const user = { id: username, username, ...hashPassword(password), createdAt: new Date().toISOString() };
-      adminUsers.push(user);
       try {
-        await persistAdminUsers();
-      } catch {
-        adminUsers.pop();
+        const user = insertAdminUser(username, password);
+        return sendJson(response, 200, { user: publicAdminUser(user, adminId) });
+      } catch (error) {
+        if (String(error?.code).startsWith('SQLITE_CONSTRAINT')) return sendJson(response, 409, { error: 'Este usuário já está cadastrado.' });
         return sendJson(response, 500, { error: 'Não foi possível salvar o usuário.' });
       }
-      return sendJson(response, 200, { user: publicAdminUser(user, adminId) });
     }
     if (request.method === 'DELETE') {
       const userId = new URL(request.url, 'http://localhost').searchParams.get('userId') || '';
@@ -792,11 +913,9 @@ async function handle(request, response) {
       if (index < 0) return sendJson(response, 404, { error: 'Usuário não encontrado.' });
       if (userId === adminId) return sendJson(response, 400, { error: 'Você não pode excluir o próprio acesso.' });
       if (adminUsers.length <= 1) return sendJson(response, 400, { error: 'Mantenha pelo menos um administrador.' });
-      const previous = adminUsers.splice(index, 1)[0];
       try {
-        await persistAdminUsers();
+        if (!removeAdminUser(userId)) return sendJson(response, 404, { error: 'Usuário não encontrado.' });
       } catch {
-        adminUsers.splice(index, 0, previous);
         return sendJson(response, 500, { error: 'Não foi possível excluir o usuário.' });
       }
       revokeAdminSessions(userId);
@@ -820,12 +939,9 @@ async function handle(request, response) {
     if (password.length < 12 || password.length > 128) {
       return sendJson(response, 400, { error: 'A nova senha deve ter entre 12 e 128 caracteres.' });
     }
-    const previous = { salt: user.salt, hash: user.hash };
-    Object.assign(user, hashPassword(password));
     try {
-      await persistAdminUsers();
+      updateAdminPassword(user.id, password);
     } catch {
-      Object.assign(user, previous);
       return sendJson(response, 500, { error: 'Não foi possível atualizar a senha.' });
     }
     revokeAdminSessions(user.id, sessionToken);
@@ -916,6 +1032,51 @@ async function handle(request, response) {
     });
   }
 
+  if (pathname === '/api/streams') {
+    if (!sessionToken) return sendJson(response, 401, { error: 'Sessão encerrada.' });
+    if (currentSession?.role !== 'admin') return sendJson(response, 403, { error: 'Acesso restrito ao administrador.' });
+    if (request.method === 'GET') {
+      let livePaths = new Set();
+      try {
+        livePaths = new Set((await listActiveMediaPaths()).map((item) => item.path));
+      } catch {}
+      const stats = viewerStats();
+      return sendJson(response, 200, {
+        streams: configuredStreams.map((stream) => ({
+          ...stream,
+          live: livePaths.has(stream.path),
+          viewerCount: stats.byDrone[stream.path] || 0,
+        })),
+        viewerTotal: stats.total,
+        viewerByDrone: stats.byDrone,
+      });
+    }
+    if (request.method === 'POST') {
+      let payload;
+      try { payload = await readJson(request); } catch { return sendJson(response, 400, { error: 'Identificação do drone inválida.' }); }
+      const path = typeof payload?.path === 'string' ? payload.path.trim() : '';
+      const name = typeof payload?.name === 'string' ? payload.name.trim() : '';
+      if (!validDronePath(path) || !name || name.length > 60) {
+        return sendJson(response, 400, { error: 'Identificação do drone inválida.' });
+      }
+      upsertStream(path, name);
+      return sendJson(response, 200, { stream: { path, name, live: false } });
+    }
+    if (request.method === 'DELETE') {
+      const path = url.searchParams.get('dronePath') || '';
+      if (!validDronePath(path)) return sendJson(response, 400, { error: 'Identificação do drone inválida.' });
+      if (configuredStreams.length <= 1) return sendJson(response, 400, { error: 'Mantenha ao menos um drone configurado.' });
+      removeStream(path);
+      const token = activeViewerTokens.get(path);
+      if (token) viewerTokens.delete(token);
+      activeViewerTokens.delete(path);
+      deleteViewerLinkStmt.run(path);
+      revokeViewerSessions(path);
+      return sendJson(response, 204);
+    }
+    return sendJson(response, 405, { error: 'Método não permitido.' });
+  }
+
   if (pathname === '/api/access-link') {
     if (!sessionToken) return sendJson(response, 401, { error: 'Sessão encerrada.' });
     if (currentSession.role !== 'admin') return sendJson(response, 403, { error: 'Apenas o administrador pode gerenciar o link.' });
@@ -924,9 +1085,10 @@ async function handle(request, response) {
     if (request.method === 'GET') {
       const token = activeViewerTokens.get(dronePath) || null;
       const drone = token ? viewerTokens.get(token) : null;
+      const configured = configuredStreams.find((stream) => stream.path === dronePath);
       return sendJson(response, 200, {
         token, baseUrl: shareBaseUrl, dronePath,
-        droneName: drone?.name || dronePath,
+        droneName: drone?.name || configured?.name || dronePath,
       });
     }
     if (request.method === 'POST') {
@@ -941,13 +1103,18 @@ async function handle(request, response) {
       const requestedPath = payload.dronePath || dronePath;
       const requestedName = typeof payload.droneName === 'string' ? payload.droneName.trim().slice(0, 60) : requestedPath;
       if (!validDronePath(requestedPath) || !requestedName) return sendJson(response, 400, { error: 'Identificação do drone inválida.' });
-      const previousToken = activeViewerTokens.get(requestedPath);
-      if (previousToken) viewerTokens.delete(previousToken);
       let nextToken;
       do {
         nextToken = randomBytes(32).toString('base64url');
       } while (viewerTokens.has(nextToken));
       const drone = { path: requestedPath, name: requestedName };
+      if (!configuredStreams.some((stream) => stream.path === requestedPath)) upsertStream(requestedPath, requestedName);
+      try {
+        usersDb.prepare('DELETE FROM vigia_viewer_links WHERE drone_path = ?').run(requestedPath);
+        insertViewerLinkStmt.run(nextToken, requestedPath, requestedName, new Date().toISOString());
+      } catch {
+        return sendJson(response, 500, { error: 'Não foi possível gerar o link.' });
+      }
       activeViewerTokens.set(requestedPath, nextToken);
       viewerTokens.set(nextToken, drone);
       revokeViewerSessions(requestedPath);
@@ -959,6 +1126,7 @@ async function handle(request, response) {
       const token = activeViewerTokens.get(dronePath);
       if (token) viewerTokens.delete(token);
       activeViewerTokens.delete(dronePath);
+      deleteViewerLinkStmt.run(dronePath);
       revokeViewerSessions(dronePath);
       return sendJson(response, 204, null);
     }
@@ -1055,7 +1223,7 @@ async function handle(request, response) {
       if (!upstreamSegments.length) return sendJson(response, 404, { error: 'Transmiss�o n�o encontrada.' }, streamCorsHeaders());
       const upstreamUrl = new URL(`${hlsOrigin.replace(/\/+$/, '')}/${dronePath}/${upstreamSegments.join('/')}`);
       for (const [name, value] of url.searchParams) {
-        if (name === 'ticket' || name.toLowerCase().startsWith('_hls_')) continue;
+        if (name === 'ticket') continue;
         upstreamUrl.searchParams.append(name, value);
       }
       const controller = new AbortController();
@@ -1143,7 +1311,8 @@ async function handle(request, response) {
     if (request.method === 'HEAD') return response.end();
     await pipeline(createReadStream(fullPath), response);
   } catch {
-    sendJson(response, 404, { error: 'Arquivo não encontrado.' });
+    if (!response.headersSent) sendJson(response, 404, { error: 'Arquivo não encontrado.' });
+    else response.destroy();
   }
 }
 
@@ -1156,9 +1325,11 @@ const server = createServer((request, response) => {
 });
 
 await loadAdminUsers();
+loadPersistedState();
+configuredStreams = loadStreams();
 
 server.listen(port, host, () => {
-  console.log(`COPPM VIGIA disponível na porta ${port}.`);
+  console.log(`COPPM RPAS disponível na porta ${port}.`);
   if (hlsTranscoder) {
     hlsTranscodeTimer = setInterval(syncHlsTranscoders, 3000);
     hlsTranscodeTimer.unref();

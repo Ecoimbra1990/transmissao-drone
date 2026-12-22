@@ -3,6 +3,7 @@ import { createHmac } from 'node:crypto';
 import { once } from 'node:events';
 import { spawn } from 'node:child_process';
 import { rm } from 'node:fs/promises';
+import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer } from 'node:net';
@@ -18,7 +19,7 @@ let mediaApiServer;
 let mediaApiOrigin;
 const mediaPathConfigs = new Map();
 const streamTicketSecret = 'test-stream-ticket-secret-with-at-least-32-characters';
-const usersFile = join(tmpdir(), 'vigia-test-users.json');
+const dbFile = join(tmpdir(), 'vigia-test.db');
 
 async function getFreePort() {
   const probe = createServer();
@@ -80,7 +81,58 @@ function makeStreamTicket(dronePath, lifetimeSeconds = 600) {
   return `${signingInput}.${signature}`;
 }
 
+async function startServer(port) {
+  const listenPort = port ?? await getFreePort();
+  const serverOrigin = `http://127.0.0.1:${listenPort}`;
+  const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'server.js'], {
+    cwd: new URL('..', import.meta.url),
+    env: {
+      ...process.env,
+      PORT: String(listenPort),
+      DASHBOARD_USER: 'unit-test',
+      DASHBOARD_PASSWORD: 'a-test-password-long-enough',
+      DJI_RTMP_TOKEN: 'test-rtmp-token',
+      MTX_VIEWER_USER: 'test-viewer',
+      MTX_VIEWER_PASSWORD: 'test-viewer-password',
+      MTX_HLS_ORIGIN: hlsOrigin,
+      MTX_API_URL: mediaApiOrigin,
+      STREAM_TICKET_SECRET: streamTicketSecret,
+      MEDIA_CONTROL_ENABLED: 'true',
+      MEDIAMTX_EXECUTABLE: `${process.cwd()}\\missing-mediamtx.exe`,
+      PUBLIC_BASE_URL: 'https://public.example.test',
+      RECORDINGS_DIR: `${process.cwd()}\\test-recordings`,
+      VIGIA_DB_FILE: dbFile,
+    },
+    stdio: 'ignore',
+  });
+  for (let attempt = 0; attempt < 30; attempt += 1) {
+    try {
+      await fetch(`${serverOrigin}/api/session`);
+      origin = serverOrigin;
+      serverProcess = child;
+      return child;
+    } catch {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
+  child.kill('SIGKILL');
+  throw new Error('Servidor de teste não iniciou.');
+}
+
+async function stopServer() {
+  if (serverProcess && serverProcess.exitCode === null) {
+    const exited = once(serverProcess, 'exit');
+    serverProcess.kill('SIGTERM');
+    await exited;
+  }
+  serverProcess = null;
+}
+
+
 before(async () => {
+  await rm(dbFile, { force: true });
+  await rm(`${dbFile}-wal`, { force: true });
+  await rm(`${dbFile}-shm`, { force: true });
   hlsServer = createHttpServer((request, response) => {
     const requestUrl = new URL(request.url, 'http://localhost');
     if (requestUrl.pathname === '/drone-2/index.m3u8' && !requestUrl.searchParams.has('ticket')) {
@@ -92,6 +144,25 @@ before(async () => {
     if (requestUrl.pathname === '/drone-2/chunk-1.m4s' && !requestUrl.searchParams.has('ticket')) {
       response.writeHead(200, { 'Content-Type': 'video/mp4' });
       response.end('segment');
+      return;
+    }
+    if (requestUrl.pathname === '/drone-ll/index.m3u8' && !requestUrl.searchParams.has('ticket')
+      && requestUrl.searchParams.get('_hls_msn') === '1') {
+      response.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' });
+      response.end([
+        '#EXTM3U',
+        '#EXT-X-MAP:URI="init.mp4"',
+        '#EXT-X-PART:DURATION=0.200,URI="part-1.m4s"',
+        '#EXT-X-PRELOAD-HINT:TYPE=PART,URI="part-2.m4s"',
+        '#EXTINF:1.0,',
+        'seg-1.m4s',
+        '',
+      ].join('\n'));
+      return;
+    }
+    if (requestUrl.pathname === '/drone-ll/part-1.m4s' && !requestUrl.searchParams.has('ticket')) {
+      response.writeHead(200, { 'Content-Type': 'video/iso.segment' });
+      response.end(`part:${requestUrl.searchParams.get('_hls_part') || ''}`);
       return;
     }
     response.writeHead(404).end();
@@ -156,39 +227,7 @@ before(async () => {
   await once(mediaApiServer, 'listening');
   mediaApiOrigin = `http://127.0.0.1:${mediaApiServer.address().port}`;
 
-  const port = await getFreePort();
-  origin = `http://127.0.0.1:${port}`;
-  serverProcess = spawn(process.execPath, ['server.js'], {
-    cwd: new URL('..', import.meta.url),
-    env: {
-      ...process.env,
-      PORT: String(port),
-      DASHBOARD_USER: 'unit-test',
-      DASHBOARD_PASSWORD: 'a-test-password-long-enough',
-      DJI_RTMP_TOKEN: 'test-rtmp-token',
-      MTX_VIEWER_USER: 'test-viewer',
-      MTX_VIEWER_PASSWORD: 'test-viewer-password',
-      MTX_HLS_ORIGIN: hlsOrigin,
-      MTX_API_URL: mediaApiOrigin,
-      STREAM_TICKET_SECRET: streamTicketSecret,
-      MEDIA_CONTROL_ENABLED: 'true',
-      MEDIAMTX_EXECUTABLE: `${process.cwd()}\\missing-mediamtx.exe`,
-      PUBLIC_BASE_URL: 'https://public.example.test',
-      RECORDINGS_DIR: `${process.cwd()}\\test-recordings`,
-      VIGIA_USERS_FILE: usersFile,
-    },
-    stdio: 'ignore',
-  });
-
-  for (let attempt = 0; attempt < 30; attempt += 1) {
-    try {
-      await fetch(`${origin}/api/session`);
-      return;
-    } catch {
-      await new Promise((resolve) => setTimeout(resolve, 100));
-    }
-  }
-  throw new Error('Servidor de teste não iniciou.');
+await startServer();
 });
 
 test('rota de QR /watch entrega o app e arquivos ausentes continuam 404', async () => {
@@ -206,11 +245,7 @@ test('rota de QR /watch entrega o app e arquivos ausentes continuam 404', async 
 });
 
 after(async () => {
-  if (serverProcess && serverProcess.exitCode === null) {
-    const exited = once(serverProcess, 'exit');
-    serverProcess.kill('SIGTERM');
-    await exited;
-  }
+  await stopServer();
   if (hlsServer) {
     const closed = once(hlsServer, 'close');
     hlsServer.close();
@@ -221,13 +256,15 @@ after(async () => {
     mediaApiServer.close();
     await closed;
   }
-  await rm(usersFile, { force: true });
+  await rm(dbFile, { force: true });
+  await rm(`${dbFile}-wal`, { force: true });
+  await rm(`${dbFile}-shm`, { force: true });
 });
 
 test('protege o painel, autentica e encerra a sessão', async () => {
   const homepage = await api('/');
   assert.equal(homepage.status, 200);
-  assert.match(await homepage.text(), /COPPM VIGIA/);
+  assert.match(await homepage.text(), /COPPM RPAS/);
   assert.match(homepage.headers.get('content-security-policy'), /script-src 'self' https:\/\/static\.cloudflareinsights\.com/);
   const anonymousSession = await api('/api/session');
   assert.equal(anonymousSession.status, 200);
@@ -434,6 +471,23 @@ test('valida ticket de vídeo, limita caminho e propaga o ticket aos segmentos H
   assert.equal(preflight.headers.get('access-control-allow-origin'), '*');
 });
 
+test('propaga ticket e parâmetros LL-HLS em parts, init e preload hints', async () => {
+  const ticket = makeStreamTicket('drone-ll');
+  const encoded = encodeURIComponent(ticket);
+  const manifest = await api(`/live/drone-ll/index.m3u8?_hls_msn=1&ticket=${encoded}`);
+  assert.equal(manifest.status, 200);
+  const body = await manifest.text();
+  assert.match(body, /init\.mp4\?ticket=/);
+  assert.match(body, /part-1\.m4s\?ticket=/);
+  assert.match(body, /part-2\.m4s\?ticket=/);
+  assert.match(body, /seg-1\.m4s\?ticket=/);
+
+  const part = await api(`/live/drone-ll/part-1.m4s?_hls_part=1&ticket=${encoded}`);
+  assert.equal(part.status, 200);
+  assert.equal(await part.text(), 'part:1');
+  assert.equal(part.headers.get('cache-control'), 'no-store');
+});
+
 test('lista somente streams ativos e restringe a lista do convidado ao seu drone', async () => {
   mediaPathConfigs.set('drone-2', {
     name: 'drone-2', ready: true, online: true, record: false,
@@ -596,6 +650,9 @@ test('gerencia usuários locais, altera senha e revoga acesso ao excluir', async
     body: JSON.stringify({ username: 'analista-1', password: 'first-password-valid' }),
   });
   assert.equal(duplicate.status, 409);
+  const db = new DatabaseSync(dbFile, { readOnly: true });
+  assert.equal(db.prepare('SELECT username FROM vigia_admins ORDER BY id').all().map((row) => row.username).join(','), 'analista-1,unit-test');
+  db.close();
 
   const login = await api('/api/login', {
     method: 'POST',
@@ -642,4 +699,88 @@ test('gerencia usuários locais, altera senha e revoga acesso ao excluir', async
   assert.equal(deleted.status, 204);
   assert.equal((await api('/api/admin-users', { cookie: reloginCookie })).status, 401);
   assert.deepEqual((await (await api('/api/admin-users', { authenticated: true })).json()).users.map((u) => u.username), ['unit-test']);
+});
+
+test('persiste usuários, links, sessões e espectadores no SQLite após reiniciar', async () => {
+  const created = await api('/api/admin-users', {
+    method: 'POST',
+    authenticated: true,
+    body: JSON.stringify({ username: 'persist-1', password: 'persist-password-1' }),
+  });
+  assert.equal(created.status, 200);
+
+  const link = await api('/api/access-link?dronePath=drone-2', { authenticated: true });
+  assert.equal(link.status, 200);
+  const { token } = await link.json();
+  assert.ok(token);
+
+  const viewerLogin = await api('/api/viewer-link-login', {
+    method: 'POST',
+    body: JSON.stringify({ token }),
+  });
+  assert.equal(viewerLogin.status, 200);
+  const viewerCookie = viewerLogin.headers.get('set-cookie').split(';')[0];
+
+  const adminCookie = cookie;
+  await stopServer();
+  await startServer();
+
+  assert.equal((await api('/api/session', { cookie: adminCookie })).status, 200);
+  assert.equal((await api('/api/session', { cookie: viewerCookie })).status, 200);
+  const stats = await (await api('/api/viewer-stats', { authenticated: true })).json();
+  assert.ok((stats.byDrone['drone-2'] || 0) >= 1);
+  const persistedLink = await (await api('/api/access-link?dronePath=drone-2', { authenticated: true })).json();
+  assert.equal(persistedLink.token, token);
+  const persistedUsers = await (await api('/api/admin-users', { authenticated: true })).json();
+  assert.ok(persistedUsers.users.some((user) => user.username === 'persist-1'));
+  assert.equal((await api('/api/login', {
+    method: 'POST',
+    body: JSON.stringify({ username: 'persist-1', password: 'persist-password-1' }),
+  })).status, 200);
+});
+
+test('identifica streams e drones para gerar QR por drone e persiste no SQLite', async () => {
+  const initial = await (await api('/api/streams', { authenticated: true })).json();
+  assert.ok(initial.streams.some((stream) => stream.path === 'mavic3t' && stream.name === 'DJI Mavic 3T'));
+
+  const created = await api('/api/streams', {
+    method: 'POST',
+    authenticated: true,
+    body: JSON.stringify({ path: 'drone-7', name: 'Drone 7' }),
+  });
+  assert.equal(created.status, 200);
+
+  const link = await api('/api/access-link?dronePath=drone-7', {
+    method: 'POST',
+    authenticated: true,
+    body: JSON.stringify({ dronePath: 'drone-7', droneName: 'Drone 7' }),
+  });
+  assert.equal(link.status, 200);
+  const share = await link.json();
+  assert.equal(share.dronePath, 'drone-7');
+  assert.equal(share.droneName, 'Drone 7');
+  assert.ok(share.token);
+
+  const autoStream = await api('/api/access-link?dronePath=drone-8', {
+    method: 'POST',
+    authenticated: true,
+    body: JSON.stringify({ dronePath: 'drone-8', droneName: 'Drone 8' }),
+  });
+  assert.equal(autoStream.status, 200);
+
+  await stopServer();
+  await startServer();
+
+  const streams = await (await api('/api/streams', { authenticated: true })).json();
+  assert.ok(streams.streams.some((stream) => stream.path === 'mavic3t' && stream.name === 'DJI Mavic 3T'));
+  assert.ok(streams.streams.some((stream) => stream.path === 'drone-7' && stream.name === 'Drone 7'));
+  assert.ok(streams.streams.some((stream) => stream.path === 'drone-8' && stream.name === 'Drone 8'));
+  const persistedShare = await (await api('/api/access-link?dronePath=drone-7', { authenticated: true })).json();
+  assert.equal(persistedShare.token, share.token);
+  assert.equal(persistedShare.droneName, 'Drone 7');
+
+  const removed = await api('/api/streams?dronePath=drone-8', { method: 'DELETE', authenticated: true });
+  assert.equal(removed.status, 204);
+  const afterDelete = await (await api('/api/streams', { authenticated: true })).json();
+  assert.equal(afterDelete.streams.some((stream) => stream.path === 'drone-8'), false);
 });

@@ -42,7 +42,7 @@ app.innerHTML = `
   <main class="viewer-entry hidden" id="viewer-entry" aria-live="polite">
     <section class="viewer-entry-card">
       <span class="live-dot"></span>
-      <div class="brand brand-entry"><span class="brand-mark">CV</span><span>COPPM VIGIA<span class="brand-dot">.</span></span></div>
+      <div class="brand brand-entry"><span class="brand-mark">CR</span><span>COPPM RPAS<span class="brand-dot">.</span></span></div>
       <h1 id="viewer-entry-title">Abrindo transmissão</h1>
       <p id="viewer-entry-message">Validando o acesso...</p>
     </section>
@@ -50,8 +50,8 @@ app.innerHTML = `
 
   <main class="login-screen" id="login-screen">
     <section class="login-card">
-      <a class="brand brand-login" href="#" aria-label="COPPM VIGIA">
-        <span class="brand-mark">CV</span><span>COPPM VIGIA<span class="brand-dot">.</span></span>
+      <a class="brand brand-login" href="#" aria-label="COPPM RPAS">
+        <span class="brand-mark">CR</span><span>COPPM RPAS<span class="brand-dot">.</span></span>
       </a>
       <p class="eyebrow">CENTRO DE INTELIGÊNCIA - COPPM</p>
       <p class="sub-identity">Comando de Operações Policiais Militares</p>
@@ -80,8 +80,8 @@ app.innerHTML = `
 
   <div class="dashboard hidden" id="dashboard">
     <aside class="sidebar">
-      <a class="brand" href="#" aria-label="COPPM VIGIA">
-        <span class="brand-mark">CV</span><span>COPPM VIGIA<span class="brand-dot">.</span></span>
+      <a class="brand" href="#" aria-label="COPPM RPAS">
+        <span class="brand-mark">CR</span><span>COPPM RPAS<span class="brand-dot">.</span></span>
       </a>
       <div class="unit-label">CENTRO DE INTELIGÊNCIA - COPPM</div>
       <div class="unit-card"><span class="unit-icon">◆</span><div><strong>Comando de Operações Policiais Militares</strong><small>Operador autorizado</small></div></div>
@@ -99,7 +99,7 @@ app.innerHTML = `
 
     <main class="main-content" id="visao">
       <header class="viewer-toolbar hidden" id="viewer-toolbar">
-        <a class="brand" href="#" aria-label="COPPM VIGIA"><span class="brand-mark">CV</span><span>COPPM VIGIA<span class="brand-dot">.</span></span></a>
+        <a class="brand" href="#" aria-label="COPPM RPAS"><span class="brand-mark">CR</span><span>COPPM RPAS<span class="brand-dot">.</span></span></a>
         <span class="viewer-access-label">CONVIDADO → SOMENTE AO VIVO</span>
         <button class="logout-button" id="viewer-logout-button">Encerrar sessão</button>
       </header>
@@ -116,7 +116,7 @@ app.innerHTML = `
         <div class="status-live"><span class="live-dot" id="live-dot"></span><span id="live-label">AGUARDANDO TRANSMISSÃO</span></div>
       </section>
 
-      <section class="panel media-control-panel hidden" id="media-control">
+      <section class="panel media-control-panel hidden" id="media-control" data-section="visao">
         <div>
           <span class="eyebrow">SERVIDOR LOCAL</span>
           <h2>MediaMTX</h2>
@@ -129,7 +129,7 @@ app.innerHTML = `
         <p class="media-feedback" id="media-feedback" role="status"></p>
       </section>
 
-      <section class="panel share-link-panel hidden" id="admin-access">
+      <section class="panel share-link-panel hidden" id="admin-access" data-section="visao">
         <div class="share-link-copy">
           <span class="eyebrow">ACESSO DE CONVIDADOS</span>
           <h2>QR code por drone</h2>
@@ -157,7 +157,7 @@ app.innerHTML = `
         </div>
       </section>
 
-      <section class="panel multitela-panel">
+      <section class="panel multitela-panel" data-section="visao">
         <div class="panel-heading">
           <div><span class="eyebrow">MONITORAMENTO</span><h2>Multitela de drones</h2></div>
           <div class="multitela-controls">
@@ -175,12 +175,12 @@ app.innerHTML = `
         <p class="remote-media-notice hidden" id="remote-media-notice">O MediaMTX é iniciado no notebook; esta página recebe o vídeo pelo gateway HTTPS.</p>
       </section>
 
-      <section class="panel recordings-panel" id="gravacoes">
+      <section class="panel recordings-panel" id="gravacoes" data-section="gravacoes">
         <div class="panel-heading recordings-heading"><div><span class="eyebrow">ARQUIVO DA MISSÃO</span><h2>Gravações recentes</h2></div><span class="recording-note"><span class="record-icon">●</span> Sob controle do administrador</span></div>
         <div class="recordings-list" id="recordings-list"><div class="empty-recordings">As gravações serão listadas aqui quando houver transmissões.</div></div>
       </section>
 
-      <section class="panel users-panel hidden" id="usuarios">
+      <section class="panel users-panel hidden" id="usuarios" data-section="usuarios">
         <div class="panel-heading"><div><span class="eyebrow">GESTÃO DE ACESSO</span><h2>Usuários do painel</h2></div></div>
         <div class="users-layout">
           <div class="users-column">
@@ -210,7 +210,7 @@ app.innerHTML = `
           </div>
         </div>
       </section>
-      <footer class="page-footer"><span>COPPM VIGIA <span class="brand-dot">.</span> &nbsp;CENTRO DE INTELIGÊNCIA - COPPM</span><span>Comando de Operações Policiais Militares</span></footer>
+      <footer class="page-footer"><span>COPPM RPAS <span class="brand-dot">.</span> &nbsp;CENTRO DE INTELIGÊNCIA - COPPM</span><span>Comando de Operações Policiais Militares</span></footer>
     </main>
   </div>
 `;
@@ -338,14 +338,19 @@ function saveDrones() {
 }
 
 async function saveDrone(drone) {
-  if (supabaseEnabled) {
-    await request('/api/streams', {
-      method: 'POST',
-      body: JSON.stringify(drone),
-    });
-    return;
-  }
-  if (!saveDrones()) throw new Error('Não foi possível salvar a lista de drones neste navegador.');
+  await request('/api/streams', {
+    method: 'POST',
+    body: JSON.stringify(drone),
+  });
+  if (!supabaseEnabled) saveDrones();
+}
+
+async function loadLocalDrones() {
+  const { streams } = await request('/api/streams');
+  droneList = Array.isArray(streams) && streams.length ? streams : defaultDrones.map((drone) => ({ ...drone }));
+  saveDrones();
+  renderDroneTiles('admin');
+  await loadAccessLink();
 }
 
 async function loadCloudDrones() {
@@ -357,7 +362,9 @@ async function loadCloudDrones() {
 }
 
 function currentShareDrone() {
-  return droneList.find((drone) => drone.path === document.querySelector('#share-drone-select').value)
+  const selectedPath = document.querySelector('#share-drone-select').value;
+  return droneList.find((drone) => drone.path === selectedPath)
+    || liveStreams.find((stream) => stream.path === selectedPath)
     || droneList[0]
     || defaultDrones[0];
 }
@@ -464,9 +471,15 @@ function renderDroneTiles(role) {
 
   const select = document.querySelector('#share-drone-select');
   const selectedPath = select.value;
-  select.innerHTML = droneList.map((drone) =>
+  const shareOptions = droneList.map((drone) => ({ path: drone.path, name: drone.name }));
+  for (const stream of liveStreams) {
+    if (!shareOptions.some((drone) => drone.path === stream.path)) {
+      shareOptions.push({ path: stream.path, name: `${configuredDrone(stream.path).name} (stream ativo)` });
+    }
+  }
+  select.innerHTML = shareOptions.map((drone) =>
     `<option value="${escapeHtml(drone.path)}">${escapeHtml(drone.name)}</option>`).join('');
-  if (droneList.some((drone) => drone.path === selectedPath)) select.value = selectedPath;
+  if (shareOptions.some((drone) => drone.path === selectedPath)) select.value = selectedPath;
 
   stopVideoPlayers();
   for (const drone of visibleDrones) startDroneVideo(drone);
@@ -493,6 +506,27 @@ async function loadRecordingSettings() {
   }
 }
 
+const sectionPanels = Array.from(document.querySelectorAll('[data-section]'));
+const navSections = ['visao', 'gravacoes', 'usuarios'];
+
+function panelBaseVisible(panel) {
+  if (panel.id === 'media-control') return dashboardRole === 'admin' && localPanel;
+  if (panel.id === 'admin-access') return dashboardRole === 'admin';
+  return true;
+}
+
+function applyHashNavigation() {
+  if (dashboardRole !== 'admin') return;
+  const requested = decodeURIComponent(window.location.hash.slice(1).split('?')[0]);
+  const section = navSections.includes(requested) ? requested : 'visao';
+  for (const panel of sectionPanels) {
+    panel.classList.toggle('hidden', !panelBaseVisible(panel) || panel.dataset.section !== section);
+  }
+  document.querySelectorAll('.nav-link').forEach((link) => {
+    link.classList.toggle('active', link.getAttribute('href') === `#${section}`);
+  });
+}
+
 function showDashboard(role, session = {}) {
   if (role !== 'admin' && role !== 'viewer') {
     showLogin();
@@ -517,6 +551,7 @@ function showDashboard(role, session = {}) {
   if (authTimer) clearInterval(authTimer);
   if (viewerStatsTimer) clearInterval(viewerStatsTimer);
   renderDroneTiles(role);
+  applyHashNavigation();
   if (role === 'admin') {
     if (!supabaseEnabled) loadRecordingSettings();
     loadRecordings();
@@ -529,17 +564,15 @@ function showDashboard(role, session = {}) {
         document.querySelector('#share-feedback').textContent = error.message;
       });
     } else {
-      loadAccessLink();
+      loadLocalDrones().catch((error) => {
+        document.querySelector('#share-feedback').textContent = error.message;
+      });
     }
     if (localPanel) {
       loadMediaStatus();
       loadLiveStreams();
       mediaTimer = setInterval(loadMediaStatus, 5000);
       liveStreamTimer = setInterval(loadLiveStreams, 2000);
-      if (!supabaseEnabled) {
-        viewerStatsTimer = setInterval(loadViewerStats, 10_000);
-        loadViewerStats();
-      }
     }
   }
   if (role === 'viewer') {
@@ -772,13 +805,13 @@ function startDroneVideo(drone) {
     }
   } else if (Hls.isSupported()) {
     const hls = new Hls({
-      lowLatencyMode: false,
-      liveSyncDurationCount: 2,
-      liveMaxLatencyDurationCount: 8,
+      lowLatencyMode: true,
+      liveSyncDurationCount: 1,
+      liveMaxLatencyDurationCount: 3,
       liveDurationInfinity: true,
-      backBufferLength: 30,
-      maxBufferLength: 20,
-      maxLiveSyncPlaybackRate: 1.0,
+      backBufferLength: 15,
+      maxBufferLength: 6,
+      maxLiveSyncPlaybackRate: 1.5,
       manifestLoadingMaxRetry: 20,
       manifestLoadingRetryDelay: 1000,
       levelLoadingRetryDelay: 1000,
@@ -952,7 +985,7 @@ async function loadAccessLink() {
 
 let activeShareUrl;
 
-async function displayAccessLink({ token, baseUrl, droneName }) {
+async function displayAccessLink({ token, baseUrl, dronePath, droneName }) {
   const qrCanvas = document.querySelector('#share-qr');
   const hasLink = Boolean(token);
   qrCanvas.classList.toggle('hidden', !hasLink);
@@ -963,14 +996,18 @@ async function displayAccessLink({ token, baseUrl, droneName }) {
   document.querySelector('#whatsapp-link-button').classList.toggle('hidden', !hasLink);
   document.querySelector('#revoke-link-button').classList.toggle('hidden', !hasLink);
   document.querySelector('#generate-link-button').textContent = hasLink ? 'Gerar novo QR code' : 'Gerar QR code';
+  const selectedDrone = currentShareDrone();
+  const identifiedName = droneName || selectedDrone.name;
+  const identifiedPath = dronePath || selectedDrone.path;
   document.querySelector('#share-state').textContent = hasLink
-    ? `Link de ${droneName || currentShareDrone().name} ativo até ser revogado ou substituído.`
-    : 'Crie um QR code para esta transmissão.';
+    ? `Link de ${identifiedName} (stream ${identifiedPath}) ativo até ser revogado ou substituído.`
+    : `Crie um QR code para ${identifiedName} (stream ${identifiedPath}).`;
   activeShareUrl = null;
   if (!hasLink) return;
 
   const shareUrl = new URL(baseUrl || window.location.origin);
   shareUrl.pathname = '/watch';
+  shareUrl.searchParams.set('drone', identifiedPath);
   shareUrl.hash = `watch=${token}`;
   activeShareUrl = shareUrl.toString();
   document.querySelector('#share-link').textContent = activeShareUrl;
@@ -1260,7 +1297,7 @@ document.querySelector('#drone-grid').addEventListener('click', async (event) =>
       if (supabaseEnabled) {
         await request(`/api/streams?dronePath=${encodeURIComponent(removedPath)}`, { method: 'DELETE' });
       } else {
-        await request(`/api/access-link?dronePath=${encodeURIComponent(removedPath)}`, { method: 'DELETE' });
+        await request(`/api/streams?dronePath=${encodeURIComponent(removedPath)}`, { method: 'DELETE' });
       }
     } catch (error) {
       document.querySelector('#share-feedback').textContent = error.message;
@@ -1315,10 +1352,10 @@ document.querySelector('#stop-media-button').addEventListener('click', async () 
   }
 });
 
+window.addEventListener('hashchange', applyHashNavigation);
 document.querySelectorAll('.nav-link').forEach((link) => {
   link.addEventListener('click', () => {
-    document.querySelectorAll('.nav-link').forEach((item) => item.classList.remove('active'));
-    link.classList.add('active');
+    if (link.getAttribute('href') === window.location.hash) applyHashNavigation();
   });
 });
 

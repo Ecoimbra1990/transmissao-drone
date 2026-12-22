@@ -5,7 +5,7 @@ rtmpAddress: :1935
 
 hls: yes
 hlsAddress: :8888
-hlsVariant: mpegts
+hlsVariant: lowLatency
 hlsSegmentCount: 7
 hlsSegmentDuration: 1s
 hlsPartDuration: 200ms

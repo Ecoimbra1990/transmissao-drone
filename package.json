@@ -5,8 +5,8 @@
   "type": "module",
   "scripts": {
     "build": "vite build",
-    "test": "node --test",
-    "start": "node server.js"
+    "test": "node --disable-warning=ExperimentalWarning --test",
+    "start": "node --disable-warning=ExperimentalWarning server.js"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.120.1",
