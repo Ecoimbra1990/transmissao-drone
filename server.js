@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { createReadStream } from 'node:fs';
-import { readFile, readdir, stat, access } from 'node:fs/promises';
+import { readFile, readdir, stat, access, writeFile, rename, unlink } from 'node:fs/promises';
 import { createServer as createTcpServer, createConnection, isIP } from 'node:net';
 import { createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { extname, join, relative, resolve, sep } from 'node:path';
@@ -12,6 +12,7 @@ import { createHlsTranscoder } from './hls-transcoder.js';
 const root = fileURLToPath(new URL('.', import.meta.url));
 const publicDir = resolve(root, 'dist');
 const recordingsDir = resolve(process.env.RECORDINGS_DIR || join(root, 'recordings'));
+const usersFile = resolve(process.env.VIGIA_USERS_FILE || join(root, 'vigia-users.json'));
 const port = Number(process.env.PORT || 3000);
 const host = process.env.HOST || '0.0.0.0';
 const mediaExecutable = resolve(process.env.MEDIAMTX_EXECUTABLE || join(root, 'tools', 'mediamtx', 'mediamtx.exe'));
@@ -89,8 +90,85 @@ if (process.env.PUBLIC_BASE_URL) {
 }
 const publicBaseUrl = shareBaseUrl ? new URL(shareBaseUrl) : null;
 
-const dashboardSalt = randomBytes(16);
-const dashboardHash = scryptSync(dashboardPassword, dashboardSalt, 64);
+let adminUsers = [];
+let usersWriteQueue = Promise.resolve();
+
+function normalizeUsername(value) {
+  return typeof value === 'string' ? value.trim().toLowerCase() : '';
+}
+
+function hashPassword(password, salt = randomBytes(16)) {
+  return { salt: salt.toString('hex'), hash: scryptSync(password, salt, 64).toString('hex') };
+}
+
+function verifyPassword(password, user) {
+  if (typeof password !== 'string' || password.length > 512) return false;
+  const salt = Buffer.from(user.salt, 'hex');
+  const expected = Buffer.from(user.hash, 'hex');
+  const actual = scryptSync(password, salt, expected.length);
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+
+function publicAdminUser(user, currentUserId) {
+  return {
+    id: user.id,
+    username: user.username,
+    email: user.username,
+    createdAt: user.createdAt,
+    isSelf: user.id === currentUserId,
+  };
+}
+
+async function persistAdminUsers() {
+  const snapshot = JSON.stringify({ users: adminUsers }, null, 2);
+  usersWriteQueue = usersWriteQueue.then(async () => {
+    const tempFile = `${usersFile}.${randomBytes(6).toString('hex')}.tmp`;
+    await writeFile(tempFile, snapshot, { encoding: 'utf8', mode: 0o600 });
+    try {
+      await rename(tempFile, usersFile);
+    } catch (error) {
+      await unlink(tempFile).catch(() => {});
+      throw error;
+    }
+  });
+  await usersWriteQueue;
+}
+
+async function loadAdminUsers() {
+  let parsed = null;
+  try {
+    parsed = JSON.parse(await readFile(usersFile, 'utf8'));
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+  const valid = Array.isArray(parsed?.users) ? parsed.users.filter((user) => user
+    && typeof user.id === 'string'
+    && typeof user.username === 'string'
+    && /^[a-z0-9._@-]{3,100}$/.test(user.id)
+    && typeof user.salt === 'string'
+    && typeof user.hash === 'string'
+    && /^[0-9a-f]{32}$/i.test(user.salt)
+    && /^[0-9a-f]{128}$/i.test(user.hash)) : [];
+  if (valid.length) {
+    adminUsers = valid.map((user) => ({
+      id: user.id,
+      username: user.username,
+      salt: user.salt,
+      hash: user.hash,
+      createdAt: user.createdAt || new Date().toISOString(),
+    }));
+    return;
+  }
+  const seedId = normalizeUsername(dashboardUser);
+  const credentials = hashPassword(dashboardPassword);
+  adminUsers = [{
+    id: seedId,
+    username: seedId,
+    ...credentials,
+    createdAt: new Date().toISOString(),
+  }];
+  await persistAdminUsers();
+}
 const mimeTypes = {
   '.css': 'text/css; charset=utf-8',
   '.html': 'text/html; charset=utf-8',
@@ -148,14 +226,21 @@ function sessionCookie(token, request, maxAge = sessionLifetime / 1000) {
   return `session=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAge}${secure}`;
 }
 
-function createSession(role, drone = null) {
+function createSession(role, drone = null, userId = null) {
   const token = randomBytes(32).toString('base64url');
   sessions.set(token, {
     role,
+    ...(userId ? { userId } : {}),
     ...(drone ? { dronePath: drone.path, droneName: drone.name } : {}),
     expiresAt: Date.now() + sessionLifetime,
   });
   return token;
+}
+
+function revokeAdminSessions(userId, exceptToken = null) {
+  for (const [token, session] of sessions) {
+    if (session.role === 'admin' && session.userId === userId && token !== exceptToken) sessions.delete(token);
+  }
 }
 
 function revokeViewerSessions(dronePath) {
@@ -609,18 +694,16 @@ async function handle(request, response) {
     if (!credentials || typeof credentials !== 'object' || Array.isArray(credentials)) {
       return sendJson(response, 400, { error: 'Dados de acesso inválidos.' });
     }
-    const usernameMatches = compareSecret(credentials.username, dashboardUser);
-    const passwordMatches = typeof credentials.password === 'string'
-      && credentials.password.length <= 512
-      && safeEqual(scryptSync(credentials.password, dashboardSalt, 64), dashboardHash);
-    if (!usernameMatches || !passwordMatches) {
+    const normalized = normalizeUsername(credentials.username);
+    const user = adminUsers.find((item) => item.id === normalized);
+    if (!user || !verifyPassword(credentials.password, user)) {
       attempt.count += 1;
       loginAttempts.set(ip, attempt);
       return sendJson(response, 401, { error: 'Usuário ou senha incorretos.' });
     }
     loginAttempts.delete(ip);
-    const token = createSession('admin');
-    return sendJson(response, 200, { authenticated: true, role: 'admin' }, {
+    const token = createSession('admin', null, user.id);
+    return sendJson(response, 200, { authenticated: true, role: 'admin', userId: user.id }, {
       'Set-Cookie': sessionCookie(token, request),
     });
   }
@@ -668,6 +751,85 @@ async function handle(request, response) {
     return sendJson(response, 204, null, {
       'Set-Cookie': sessionCookie('', request, 0),
     });
+  }
+
+  if (pathname === '/api/admin-users') {
+    if (!sessionToken) return sendJson(response, 401, { error: 'Sessão encerrada.' });
+    if (currentSession?.role !== 'admin') return sendJson(response, 403, { error: 'Acesso restrito ao administrador.' });
+    const adminId = currentSession.userId;
+    if (request.method === 'GET') {
+      return sendJson(response, 200, {
+        users: adminUsers.map((user) => publicAdminUser(user, adminId)),
+      });
+    }
+    if (request.method === 'POST') {
+      let payload;
+      try { payload = await readJson(request); } catch { return sendJson(response, 400, { error: 'Dados inválidos.' }); }
+      const username = normalizeUsername(payload?.username ?? payload?.email);
+      const password = typeof payload?.password === 'string' ? payload.password : '';
+      if (!/^[a-z0-9._@-]{3,100}$/.test(username)) {
+        return sendJson(response, 400, { error: 'Informe um usuário válido (3 a 100 caracteres: letras, números, ponto, traço, sublinhado ou @).' });
+      }
+      if (password.length < 12 || password.length > 128) {
+        return sendJson(response, 400, { error: 'A senha deve ter entre 12 e 128 caracteres.' });
+      }
+      if (adminUsers.some((user) => user.id === username)) {
+        return sendJson(response, 409, { error: 'Este usuário já está cadastrado.' });
+      }
+      const user = { id: username, username, ...hashPassword(password), createdAt: new Date().toISOString() };
+      adminUsers.push(user);
+      try {
+        await persistAdminUsers();
+      } catch {
+        adminUsers.pop();
+        return sendJson(response, 500, { error: 'Não foi possível salvar o usuário.' });
+      }
+      return sendJson(response, 200, { user: publicAdminUser(user, adminId) });
+    }
+    if (request.method === 'DELETE') {
+      const userId = new URL(request.url, 'http://localhost').searchParams.get('userId') || '';
+      const index = adminUsers.findIndex((user) => user.id === userId);
+      if (index < 0) return sendJson(response, 404, { error: 'Usuário não encontrado.' });
+      if (userId === adminId) return sendJson(response, 400, { error: 'Você não pode excluir o próprio acesso.' });
+      if (adminUsers.length <= 1) return sendJson(response, 400, { error: 'Mantenha pelo menos um administrador.' });
+      const previous = adminUsers.splice(index, 1)[0];
+      try {
+        await persistAdminUsers();
+      } catch {
+        adminUsers.splice(index, 0, previous);
+        return sendJson(response, 500, { error: 'Não foi possível excluir o usuário.' });
+      }
+      revokeAdminSessions(userId);
+      return sendJson(response, 204);
+    }
+    return sendJson(response, 405, { error: 'Método não permitido.' });
+  }
+
+  if (pathname === '/api/change-password' && request.method === 'POST') {
+    if (!sessionToken) return sendJson(response, 401, { error: 'Sessão encerrada.' });
+    if (currentSession?.role !== 'admin') return sendJson(response, 403, { error: 'Acesso restrito ao administrador.' });
+    const user = adminUsers.find((item) => item.id === currentSession.userId);
+    if (!user) return sendJson(response, 401, { error: 'Sessão encerrada.' });
+    let payload;
+    try { payload = await readJson(request); } catch { return sendJson(response, 400, { error: 'Dados inválidos.' }); }
+    const currentPassword = typeof payload?.currentPassword === 'string' ? payload.currentPassword : '';
+    const password = typeof payload?.password === 'string' ? payload.password : '';
+    if (!verifyPassword(currentPassword, user)) {
+      return sendJson(response, 401, { error: 'Senha atual incorreta.' });
+    }
+    if (password.length < 12 || password.length > 128) {
+      return sendJson(response, 400, { error: 'A nova senha deve ter entre 12 e 128 caracteres.' });
+    }
+    const previous = { salt: user.salt, hash: user.hash };
+    Object.assign(user, hashPassword(password));
+    try {
+      await persistAdminUsers();
+    } catch {
+      Object.assign(user, previous);
+      return sendJson(response, 500, { error: 'Não foi possível atualizar a senha.' });
+    }
+    revokeAdminSessions(user.id, sessionToken);
+    return sendJson(response, 200, { ok: true });
   }
 
   if (pathname === '/api/recording-settings') {
@@ -993,8 +1155,10 @@ const server = createServer((request, response) => {
   });
 });
 
+await loadAdminUsers();
+
 server.listen(port, host, () => {
-  console.log(`Vigia disponível na porta ${port}.`);
+  console.log(`COPPM VIGIA disponível na porta ${port}.`);
   if (hlsTranscoder) {
     hlsTranscodeTimer = setInterval(syncHlsTranscoders, 3000);
     hlsTranscodeTimer.unref();

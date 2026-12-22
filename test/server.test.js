@@ -2,6 +2,9 @@ import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { once } from 'node:events';
 import { spawn } from 'node:child_process';
+import { rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createServer } from 'node:net';
 import { createServer as createHttpServer, request as httpRequest } from 'node:http';
 import { after, before, test } from 'node:test';
@@ -15,6 +18,7 @@ let mediaApiServer;
 let mediaApiOrigin;
 const mediaPathConfigs = new Map();
 const streamTicketSecret = 'test-stream-ticket-secret-with-at-least-32-characters';
+const usersFile = join(tmpdir(), 'vigia-test-users.json');
 
 async function getFreePort() {
   const probe = createServer();
@@ -171,6 +175,7 @@ before(async () => {
       MEDIAMTX_EXECUTABLE: `${process.cwd()}\\missing-mediamtx.exe`,
       PUBLIC_BASE_URL: 'https://public.example.test',
       RECORDINGS_DIR: `${process.cwd()}\\test-recordings`,
+      VIGIA_USERS_FILE: usersFile,
     },
     stdio: 'ignore',
   });
@@ -216,6 +221,7 @@ after(async () => {
     mediaApiServer.close();
     await closed;
   }
+  await rm(usersFile, { force: true });
 });
 
 test('protege o painel, autentica e encerra a sessão', async () => {
@@ -568,4 +574,72 @@ test('contabiliza espectadores assistindo por drone somente para administrador',
   await api('/api/logout', { method: 'POST', cookie: firstCookie });
   const afterLogout = await (await api('/api/viewer-stats', { authenticated: true })).json();
   assert.equal(afterLogout.byDrone['drone-2'], 1);
+});
+
+test('gerencia usuários locais, altera senha e revoga acesso ao excluir', async () => {
+  const list = await api('/api/admin-users', { authenticated: true });
+  assert.equal(list.status, 200);
+  const initial = await list.json();
+  assert.equal(initial.users.length, 1);
+  assert.equal(initial.users[0].username, 'unit-test');
+  assert.equal(initial.users[0].isSelf, true);
+
+  const created = await api('/api/admin-users', {
+    method: 'POST',
+    authenticated: true,
+    body: JSON.stringify({ username: 'analista-1', password: 'first-password-valid' }),
+  });
+  assert.equal(created.status, 200);
+  const duplicate = await api('/api/admin-users', {
+    method: 'POST',
+    authenticated: true,
+    body: JSON.stringify({ username: 'analista-1', password: 'first-password-valid' }),
+  });
+  assert.equal(duplicate.status, 409);
+
+  const login = await api('/api/login', {
+    method: 'POST',
+    body: JSON.stringify({ username: 'analista-1', password: 'first-password-valid' }),
+  });
+  assert.equal(login.status, 200);
+  const analystCookie = login.headers.get('set-cookie').split(';')[0];
+  assert.equal((await api('/api/admin-users', { cookie: analystCookie })).status, 200);
+
+  const wrongCurrent = await api('/api/change-password', {
+    method: 'POST',
+    cookie: analystCookie,
+    body: JSON.stringify({ currentPassword: 'wrong', password: 'second-password-valid' }),
+  });
+  assert.equal(wrongCurrent.status, 401);
+
+  const changed = await api('/api/change-password', {
+    method: 'POST',
+    cookie: analystCookie,
+    body: JSON.stringify({ currentPassword: 'first-password-valid', password: 'second-password-valid' }),
+  });
+  assert.equal(changed.status, 200);
+  assert.equal((await api('/api/login', {
+    method: 'POST',
+    body: JSON.stringify({ username: 'analista-1', password: 'first-password-valid' }),
+  })).status, 401);
+  const relogin = await api('/api/login', {
+    method: 'POST',
+    body: JSON.stringify({ username: 'analista-1', password: 'second-password-valid' }),
+  });
+  assert.equal(relogin.status, 200);
+  const reloginCookie = relogin.headers.get('set-cookie').split(';')[0];
+
+  const selfDelete = await api('/api/admin-users?userId=unit-test', {
+    method: 'DELETE',
+    authenticated: true,
+  });
+  assert.equal(selfDelete.status, 400);
+
+  const deleted = await api('/api/admin-users?userId=analista-1', {
+    method: 'DELETE',
+    authenticated: true,
+  });
+  assert.equal(deleted.status, 204);
+  assert.equal((await api('/api/admin-users', { cookie: reloginCookie })).status, 401);
+  assert.deepEqual((await (await api('/api/admin-users', { authenticated: true })).json()).users.map((u) => u.username), ['unit-test']);
 });

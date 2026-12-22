@@ -28,7 +28,7 @@ O painel adota a identidade COPPM VIGIA com base no sistema visual fornecido:
 - Ingestão RTMP e reprodução web via HLS, com autenticação do publisher e do leitor.
 - Gravação automática em segmentos MP4; arquivos mantidos por sete dias e listados no painel para download.
 - **Espectadores assistindo**: contagem de sessões ativas de convidados em tempo real, total e por drone, exibida na faixa de status e em cada cartão de transmissão (`/api/viewer-stats`).
-- **Gestão de usuários** (modo Supabase): criar e excluir administradores, alterar a própria senha (`/api/admin-users`, `/api/change-password`). No painel local as credenciais permanecem no `.env`.
+- **Gestão de usuários**: criar e excluir administradores e alterar a própria senha na aba "Usuários" (`/api/admin-users`, `/api/change-password`). No modo local, os usuários ficam em `vigia-users.json` (ou `VIGIA_USERS_FILE`), criado a partir de `DASHBOARD_USER`/`DASHBOARD_PASSWORD` na primeira inicialização; senhas são armazenadas com scrypt e sessões antigas são revogadas ao trocar senha ou excluir o usuário.
 
 Cada drone usa um caminho RTMP seguro (por exemplo, `mavic3t` ou `drone-2`). O painel não se conecta diretamente ao DJI Cloud Service; o serviço DJI precisa publicar para o destino RTMP apresentado pelo painel.
 

@@ -186,6 +186,8 @@ app.innerHTML = `
           <div class="users-column">
             <h3>Alterar minha senha</h3>
             <form id="change-password-form" class="users-form">
+              <label for="current-password">Senha atual</label>
+              <input id="current-password" type="password" autocomplete="current-password" required />
               <label for="new-password">Nova senha (mínimo de 12 caracteres)</label>
               <input id="new-password" type="password" autocomplete="new-password" minlength="12" required />
               <label for="confirm-password">Confirmar nova senha</label>
@@ -193,13 +195,12 @@ app.innerHTML = `
               <button class="button button-primary" type="submit">Atualizar senha</button>
               <p class="users-feedback" id="password-feedback" role="status"></p>
             </form>
-            <p class="users-note" id="local-users-note">No painel local, as credenciais são definidas no arquivo .env (DASHBOARD_USER e DASHBOARD_PASSWORD).</p>
           </div>
           <div class="users-column" id="users-management-column">
             <h3>Administradores cadastrados</h3>
             <form id="create-user-form" class="users-form">
-              <label for="create-user-email">E-mail do novo administrador</label>
-              <input id="create-user-email" type="email" autocomplete="email" required />
+              <label for="create-user-username">Usuário ou e-mail do novo administrador</label>
+              <input id="create-user-username" type="text" autocomplete="off" required />
               <label for="create-user-password">Senha inicial (mínimo de 12 caracteres)</label>
               <input id="create-user-password" type="password" autocomplete="new-password" minlength="12" required />
               <button class="button button-primary" type="submit">Adicionar usuário</button>
@@ -520,15 +521,13 @@ function showDashboard(role, session = {}) {
     if (!supabaseEnabled) loadRecordingSettings();
     loadRecordings();
     recordingTimer = setInterval(loadRecordings, 30_000);
-    document.querySelector('#local-users-note').classList.toggle('hidden', supabaseEnabled);
-    document.querySelector('#users-management-column').classList.toggle('hidden', !supabaseEnabled);
+    loadUsers();
+    viewerStatsTimer = setInterval(loadViewerStats, 10_000);
+    loadViewerStats();
     if (supabaseEnabled) {
       loadCloudDrones().catch((error) => {
         document.querySelector('#share-feedback').textContent = error.message;
       });
-      loadUsers();
-      viewerStatsTimer = setInterval(loadViewerStats, 10_000);
-      loadViewerStats();
     } else {
       loadAccessLink();
     }
@@ -900,13 +899,13 @@ function renderUsersList(users) {
   }
   list.innerHTML = users.map((user) => `
     <div class="user-row">
-      <div class="user-details"><strong>${escapeHtml(user.email || user.id)}</strong><small>${user.isSelf ? 'Sessão atual' : 'Administrador'}</small></div>
+      <div class="user-details"><strong>${escapeHtml(user.username || user.email || user.id)}</strong><small>${user.isSelf ? 'Sessão atual' : 'Administrador'}</small></div>
       ${user.isSelf ? '' : `<button class="button button-secondary" data-delete-user="${escapeHtml(user.id)}" type="button">Excluir</button>`}
     </div>`).join('');
 }
 
 async function loadUsers() {
-  if (!supabaseEnabled || dashboardRole !== 'admin') return;
+  if (dashboardRole !== 'admin') return;
   try {
     const { users } = await request('/api/admin-users');
     renderUsersList(users);
@@ -1327,10 +1326,7 @@ document.querySelector('#change-password-form').addEventListener('submit', async
   event.preventDefault();
   const feedback = document.querySelector('#password-feedback');
   feedback.textContent = '';
-  if (!supabaseEnabled) {
-    feedback.textContent = 'Altere DASHBOARD_PASSWORD no arquivo .env e reinicie o painel local.';
-    return;
-  }
+  const currentPassword = document.querySelector('#current-password').value;
   const password = document.querySelector('#new-password').value;
   const confirm = document.querySelector('#confirm-password').value;
   if (password.length < 12) {
@@ -1342,7 +1338,7 @@ document.querySelector('#change-password-form').addEventListener('submit', async
     return;
   }
   try {
-    await request('/api/change-password', { method: 'POST', body: JSON.stringify({ password }) });
+    await request('/api/change-password', { method: 'POST', body: JSON.stringify({ currentPassword, password }) });
     event.target.reset();
     feedback.textContent = 'Senha atualizada com sucesso.';
   } catch (error) {
@@ -1354,10 +1350,10 @@ document.querySelector('#create-user-form').addEventListener('submit', async (ev
   event.preventDefault();
   const feedback = document.querySelector('#create-user-feedback');
   feedback.textContent = '';
-  const email = document.querySelector('#create-user-email').value.trim();
+  const username = document.querySelector('#create-user-username').value.trim();
   const password = document.querySelector('#create-user-password').value;
   try {
-    await request('/api/admin-users', { method: 'POST', body: JSON.stringify({ email, password }) });
+    await request('/api/admin-users', { method: 'POST', body: JSON.stringify({ username, email: username, password }) });
     event.target.reset();
     feedback.textContent = 'Administrador criado com sucesso.';
     await loadUsers();

@@ -276,9 +276,9 @@ async function handle(request: Request): Promise<Response> {
       return respond(200, { users });
     }
     if (request.method === 'POST') {
-      let payload: { email?: unknown; password?: unknown };
+      let payload: { email?: unknown; username?: unknown; password?: unknown };
       try { payload = await request.json(); } catch { return respond(400, { error: 'Dados inválidos.' }); }
-      const email = typeof payload?.email === 'string' ? payload.email.trim().toLowerCase() : '';
+      const email = typeof (payload?.email ?? payload?.username) === 'string' ? String(payload?.email ?? payload?.username).trim().toLowerCase() : '';
       const password = typeof payload?.password === 'string' ? payload.password : '';
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) {
         return respond(400, { error: 'E-mail inválido.' });
@@ -314,11 +314,16 @@ async function handle(request: Request): Promise<Response> {
   if (path === '/api/change-password' && request.method === 'POST') {
     const admin = await adminFromRequest(request);
     if (!admin) return respond(401, { error: 'Acesso restrito ao administrador.' });
-    let payload: { password?: unknown };
+    let payload: { currentPassword?: unknown; password?: unknown };
     try { payload = await request.json(); } catch { return respond(400, { error: 'Dados inválidos.' }); }
+    const currentPassword = typeof payload?.currentPassword === 'string' ? payload.currentPassword : '';
     const password = typeof payload?.password === 'string' ? payload.password : '';
+    if (currentPassword && admin.email) {
+      const { error: verifyError } = await supabase.auth.signInWithPassword({ email: admin.email, password: currentPassword });
+      if (verifyError) return respond(401, { error: 'Senha atual incorreta.' });
+    }
     if (password.length < 12 || password.length > 128) {
-      return respond(400, { error: 'A senha deve ter pelo menos 12 caracteres.' });
+      return respond(400, { error: 'A nova senha deve ter entre 12 e 128 caracteres.' });
     }
     const { error } = await supabase.auth.admin.updateUserById(admin.id, { password });
     if (error) throw error;
